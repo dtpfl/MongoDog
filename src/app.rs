@@ -1,0 +1,398 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use crate::input::process_raw_input;
+use crate::state::State;
+use std::{mem, ptr, time::Instant};
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_PAINT: u32 = 0x000F;
+const WM_MOVE: u32 = 0x0003;
+const WM_INPUT: u32 = 0x00FF;
+const WM_TIMER: u32 = 0x0113;
+const SAVE_INTERVAL_MS: u32 = 10000;
+const TIMER_ID: usize = 1;
+
+#[link(name = "user32")]
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(lpModuleName: *const u16) -> *mut std::ffi::c_void;
+    fn RegisterClassW(lpWndClass: *const WNDCLASSW) -> u16;
+    fn GetLastError() -> u32;
+    fn CreateWindowExW(
+        dwExStyle: u32,
+        lpClassName: *const u16,
+        lpWindowName: *const u16,
+        dwStyle: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        hWndParent: *mut std::ffi::c_void,
+        hMenu: *mut std::ffi::c_void,
+        hInstance: *mut std::ffi::c_void,
+        lpParam: *const std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn DefWindowProcW(hwnd: *mut std::ffi::c_void, msg: u32, wparam: usize, lparam: isize)
+        -> isize;
+    fn GetMessageW(
+        lpMsg: *mut MSG,
+        hwnd: *mut std::ffi::c_void,
+        wMsgFilterMin: u32,
+        wMsgFilterMax: u32,
+    ) -> i32;
+    fn TranslateMessage(lpMsg: *const MSG) -> i32;
+    fn DispatchMessageW(lpMsg: *const MSG) -> isize;
+    fn ShowWindow(hwnd: *mut std::ffi::c_void, nCmdShow: i32) -> i32;
+    fn PostQuitMessage(nExitCode: i32);
+    fn BeginPaint(hwnd: *mut std::ffi::c_void, lpPaint: *mut PAINTSTRUCT) -> *mut std::ffi::c_void;
+    fn EndPaint(hwnd: *mut std::ffi::c_void, lpPaint: *const PAINTSTRUCT) -> i32;
+    fn SetTimer(
+        hwnd: *mut std::ffi::c_void,
+        nIDEvent: usize,
+        uElapse: u32,
+        lpTimerFunc: Option<unsafe extern "system" fn() -> ()>,
+    ) -> usize;
+    fn KillTimer(hwnd: *mut std::ffi::c_void, uIDEvent: usize) -> i32;
+    fn InvalidateRect(
+        hwnd: *mut std::ffi::c_void,
+        lpRect: *const std::ffi::c_void,
+        bErase: i32,
+    ) -> i32;
+    fn CreateFontW(
+        cHeight: i32,
+        cWidth: i32,
+        cEscapement: i32,
+        cOrientation: i32,
+        cWeight: i32,
+        bItalic: u32,
+        bUnderline: u32,
+        bStrikeOut: u32,
+        iCharSet: u32,
+        iOutPrecision: u32,
+        iClipPrecision: u32,
+        iQuality: u32,
+        iPitchAndFamily: u32,
+        lpszFace: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn SelectObject(
+        hdc: *mut std::ffi::c_void,
+        hObject: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn SetBkMode(hdc: *mut std::ffi::c_void, iBkMode: i32) -> i32;
+    fn SetTextColor(hdc: *mut std::ffi::c_void, crColor: u32) -> i32;
+    fn DrawTextW(
+        hdc: *mut std::ffi::c_void,
+        lpchText: *mut u16,
+        cchText: i32,
+        lprc: *mut std::ffi::c_void,
+        format: u32,
+    ) -> i32;
+    fn RegisterRawInputDevices(
+        pRawInputDevices: *const RAWINPUTDEVICE,
+        uiNumDevices: u32,
+        cbSize: u32,
+    ) -> i32;
+    fn SetWindowsHookExW(
+        idHook: i32,
+        lpfn: HOOKPROC,
+        hmod: *mut std::ffi::c_void,
+        dwThreadId: u32,
+    ) -> *mut std::ffi::c_void;
+    fn UnhookWindowsHookEx(hhk: *mut std::ffi::c_void) -> i32;
+    fn CallNextHookEx(
+        hhk: *mut std::ffi::c_void,
+        nCode: i32,
+        wparam: isize,
+        lparam: isize,
+    ) -> isize;
+    fn GetAsyncKeyState(vKey: i32) -> i16;
+    fn SetWindowPos(
+        hwnd: *mut std::ffi::c_void,
+        hwndInsertAfter: *mut std::ffi::c_void,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: u32,
+    ) -> i32;
+}
+
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOSIZE: u32 = 0x0001;
+
+const WH_KEYBOARD_LL: i32 = 13;
+
+type HOOKPROC = unsafe extern "system" fn(i32, isize, isize) -> isize;
+
+#[repr(C)]
+struct WNDCLASSW {
+    style: u32,
+    lpfnWndProc:
+        Option<unsafe extern "system" fn(*mut std::ffi::c_void, u32, usize, isize) -> isize>,
+    cbClsExtra: i32,
+    cbWndExtra: i32,
+    hInstance: *mut std::ffi::c_void,
+    hIcon: *mut std::ffi::c_void,
+    hCursor: *mut std::ffi::c_void,
+    hbrBackground: *mut std::ffi::c_void,
+    lpszMenuName: *const u16,
+    lpszClassName: *const u16,
+}
+
+#[repr(C)]
+struct MSG {
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wParam: usize,
+    lParam: isize,
+    time: u32,
+    pt_x: i32,
+    pt_y: i32,
+}
+
+#[repr(C)]
+struct PAINTSTRUCT {
+    hdc: *mut std::ffi::c_void,
+    fErase: i32,
+    rcPaint_left: i32,
+    rcPaint_top: i32,
+    rcPaint_right: i32,
+    rcPaint_bottom: i32,
+    fRestore: i32,
+    fIncUpdate: i32,
+    rgbReserved: [u8; 32],
+}
+
+#[repr(C)]
+struct RAWINPUTDEVICE {
+    usUsagePage: u16,
+    usUsage: u16,
+    dwFlags: u32,
+    hwndTarget: *mut std::ffi::c_void,
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (b as u32) | ((g as u32) << 8) | ((r as u32) << 16)
+}
+
+const CLASS_NAME: &[u16] = &[
+    'I' as u16, 'n' as u16, 'p' as u16, 'u' as u16, 't' as u16, 'C' as u16, 'n' as u16, 't' as u16,
+    0,
+];
+const TITLE_STR: &[u16] = &[
+    'I' as u16, 'n' as u16, 'p' as u16, 'u' as u16, 't' as u16, ' ' as u16, 'C' as u16, 'o' as u16,
+    'u' as u16, 'n' as u16, 't' as u16, 'e' as u16, 'r' as u16, 0,
+];
+
+static mut APP_STATE: *mut State = ptr::null_mut();
+static mut LAST_SAVE: *mut Instant = ptr::null_mut();
+static mut KEYBOARD_HOOK: *mut std::ffi::c_void = ptr::null_mut();
+static mut PREV_KEY_STATES: [u16; 256] = [0; 256];
+
+fn try_save_state() {
+    unsafe {
+        if LAST_SAVE.is_null() {
+            LAST_SAVE = Box::into_raw(Box::new(Instant::now()));
+        } else {
+            let elapsed = (*LAST_SAVE).elapsed().as_millis();
+            if elapsed >= SAVE_INTERVAL_MS as u128 {
+                if !APP_STATE.is_null() {
+                    (*APP_STATE).save();
+                }
+                let _ = Box::from_raw(LAST_SAVE);
+                LAST_SAVE = Box::into_raw(Box::new(Instant::now()));
+            }
+        }
+    }
+}
+
+fn draw(hwnd: *mut std::ffi::c_void) {
+    unsafe {
+        if APP_STATE.is_null() {
+            return;
+        }
+        let s = &*APP_STATE;
+
+        let text = format!("Inputs: {}", s.input_count);
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+
+        let mut ps: PAINTSTRUCT = mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+
+        let font = CreateFontW(
+            48,
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            "Arial\0".as_ptr() as _,
+        );
+        SelectObject(hdc, font);
+        SetBkMode(hdc, 1);
+        SetTextColor(hdc, rgb(0, 0, 0));
+
+        let mut rect = [10i32, 10, 400, 100];
+        DrawTextW(hdc, wide.as_mut_ptr(), -1, &mut rect as *mut _ as _, 0);
+
+        EndPaint(hwnd, &ps);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: *mut std::ffi::c_void,
+    msg: u32,
+    _wp: usize,
+    lp: isize,
+) -> isize {
+    match msg {
+        WM_DESTROY => {
+            if !APP_STATE.is_null() {
+                (*APP_STATE).save();
+            }
+            let _ = KillTimer(hwnd, TIMER_ID);
+            PostQuitMessage(0);
+            0
+        }
+        WM_PAINT => {
+            draw(hwnd);
+            0
+        }
+        WM_MOVE => {
+            if !APP_STATE.is_null() {
+                (*APP_STATE).window_x = (lp & 0xFFFF) as i32;
+                (*APP_STATE).window_y = ((lp >> 16) & 0xFFFF) as i32;
+            }
+            DefWindowProcW(hwnd, msg, _wp, lp)
+        }
+        WM_TIMER => {
+            if !APP_STATE.is_null() {
+                for vk in 0x01..=0xFE {
+                    let state = GetAsyncKeyState(vk) as u16;
+                    let prev = PREV_KEY_STATES[vk as usize];
+                    let now_down = state & 0x8000 != 0;
+                    let was_down = prev & 0x8000 != 0;
+
+                    if now_down && !was_down {
+                        if vk == 0x01 {
+                            (*APP_STATE).left_click_count += 1;
+                            (*APP_STATE).input_count += 1;
+                            println!("Left click");
+                        } else if vk == 0x02 {
+                            (*APP_STATE).right_click_count += 1;
+                            (*APP_STATE).input_count += 1;
+                            println!("Right click");
+                        } else {
+                            (*APP_STATE).key_count += 1;
+                            (*APP_STATE).input_count += 1;
+                            println!("Key: 0x{:02X}", vk);
+                        }
+                    }
+
+                    PREV_KEY_STATES[vk as usize] = state;
+                }
+                try_save_state();
+            }
+            0
+        }
+        WM_INPUT => {
+            if !APP_STATE.is_null() {
+                process_raw_input(lp, &mut *APP_STATE);
+                let _ = InvalidateRect(hwnd, ptr::null(), 1);
+                try_save_state();
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, _wp, lp),
+    }
+}
+
+pub fn run() {
+    println!("Starting...");
+
+    unsafe {
+        let inst = GetModuleHandleW(ptr::null());
+
+        let wc = WNDCLASSW {
+            style: 3,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: inst,
+            hIcon: ptr::null_mut(),
+            hCursor: ptr::null_mut(),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: CLASS_NAME.as_ptr(),
+        };
+
+        if RegisterClassW(&wc) == 0 {
+            let err = GetLastError();
+            println!("RegisterClassW failed! Error: {}", err);
+            return;
+        }
+
+        let state = State::load();
+        let saved_x = state.window_x;
+        let saved_y = state.window_y;
+
+        let hwnd = CreateWindowExW(
+            0x100,
+            CLASS_NAME.as_ptr(),
+            TITLE_STR.as_ptr(),
+            0x00CF0000,
+            saved_x,
+            saved_y,
+            400,
+            200,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            inst,
+            ptr::null(),
+        );
+
+        if hwnd.is_null() {
+            let err = GetLastError();
+            println!("CreateWindowExW failed! Error: {}", err);
+            return;
+        }
+
+        APP_STATE = Box::into_raw(Box::new(state));
+
+        let dev = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: 0x100,
+            hwndTarget: hwnd,
+        };
+        RegisterRawInputDevices(&dev, 1, mem::size_of::<RAWINPUTDEVICE>() as u32);
+
+        let mut dev2 = dev;
+        dev2.usUsage = 0x06;
+        RegisterRawInputDevices(&dev2, 1, mem::size_of::<RAWINPUTDEVICE>() as u32);
+
+        ShowWindow(hwnd, 1);
+        SetTimer(hwnd, TIMER_ID, 100, None);
+
+        let mut msg: MSG = mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = Box::from_raw(APP_STATE);
+        if !LAST_SAVE.is_null() {
+            let _ = Box::from_raw(LAST_SAVE);
+        }
+    }
+
+    println!("Exited");
+}
