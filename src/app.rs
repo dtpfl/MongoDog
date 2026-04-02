@@ -105,7 +105,6 @@ unsafe extern "system" {
         wparam: isize,
         lparam: isize,
     ) -> isize;
-    fn GetAsyncKeyState(vKey: i32) -> i16;
     fn SetWindowPos(
         hwnd: *mut std::ffi::c_void,
         hwndInsertAfter: *mut std::ffi::c_void,
@@ -115,14 +114,14 @@ unsafe extern "system" {
         cy: i32,
         uFlags: u32,
     ) -> i32;
+    fn CreateSolidBrush(crColor: u32) -> *mut std::ffi::c_void;
+    fn FillRect(
+        hdc: *mut std::ffi::c_void,
+        lprc: *const std::ffi::c_void,
+        hbr: *mut std::ffi::c_void,
+    ) -> i32;
+    fn GetAsyncKeyState(vKey: i32) -> i16;
 }
-
-const SWP_NOZORDER: u32 = 0x0004;
-const SWP_NOSIZE: u32 = 0x0001;
-
-const WH_KEYBOARD_LL: i32 = 13;
-
-type HOOKPROC = unsafe extern "system" fn(i32, isize, isize) -> isize;
 
 #[repr(C)]
 struct WNDCLASSW {
@@ -186,8 +185,62 @@ const TITLE_STR: &[u16] = &[
 
 static mut APP_STATE: *mut State = ptr::null_mut();
 static mut LAST_SAVE: *mut Instant = ptr::null_mut();
+
+const WH_KEYBOARD_LL: i32 = 13;
+const WH_MOUSE_LL: i32 = 14;
+
+type HOOKPROC = unsafe extern "system" fn(i32, isize, isize) -> isize;
+
+static mut MOUSE_HOOK: *mut std::ffi::c_void = ptr::null_mut();
 static mut KEYBOARD_HOOK: *mut std::ffi::c_void = ptr::null_mut();
-static mut PREV_KEY_STATES: [u16; 256] = [0; 256];
+static mut WINDOW_HANDLE: *mut std::ffi::c_void = ptr::null_mut();
+static mut HELD_KEYS: [bool; 256] = [false; 256];
+
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: isize, lparam: isize) -> isize {
+    if code >= 0 {
+        if !APP_STATE.is_null() {
+            match wparam {
+                0x0201 => {
+                    (*APP_STATE).left_click_count += 1;
+                    (*APP_STATE).input_count += 1;
+                    if !WINDOW_HANDLE.is_null() {
+                        let _ = InvalidateRect(WINDOW_HANDLE, ptr::null(), 0);
+                    }
+                }
+                0x0204 => {
+                    (*APP_STATE).right_click_count += 1;
+                    (*APP_STATE).input_count += 1;
+                    if !WINDOW_HANDLE.is_null() {
+                        let _ = InvalidateRect(WINDOW_HANDLE, ptr::null(), 0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    CallNextHookEx(MOUSE_HOOK, code, wparam, lparam)
+}
+
+unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: isize, lparam: isize) -> isize {
+    if code >= 0 {
+        let vk = ((lparam >> 16) & 0xFF) as usize;
+        if wparam == 0x100 || wparam == 0x104 {
+            if !HELD_KEYS[vk] {
+                if !APP_STATE.is_null() {
+                    (*APP_STATE).key_count += 1;
+                    (*APP_STATE).input_count += 1;
+                    if !WINDOW_HANDLE.is_null() {
+                        let _ = InvalidateRect(WINDOW_HANDLE, ptr::null(), 0);
+                    }
+                }
+                HELD_KEYS[vk] = true;
+            }
+        } else if wparam == 0x101 || wparam == 0x105 {
+            HELD_KEYS[vk] = false;
+        }
+    }
+    CallNextHookEx(KEYBOARD_HOOK, code, wparam, lparam)
+}
 
 fn try_save_state() {
     unsafe {
@@ -219,6 +272,10 @@ fn draw(hwnd: *mut std::ffi::c_void) {
 
         let mut ps: PAINTSTRUCT = mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
+
+        let brush = CreateSolidBrush(rgb(255, 255, 255));
+        let mut rect = [0i32, 0, 400, 200];
+        FillRect(hdc, &rect as *const _ as _, brush);
 
         let font = CreateFontW(
             48,
@@ -274,40 +331,17 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, _wp, lp)
         }
         WM_TIMER => {
-            if !APP_STATE.is_null() {
-                for vk in 0x01..=0xFE {
-                    let state = GetAsyncKeyState(vk) as u16;
-                    let prev = PREV_KEY_STATES[vk as usize];
-                    let now_down = state & 0x8000 != 0;
-                    let was_down = prev & 0x8000 != 0;
-
-                    if now_down && !was_down {
-                        if vk == 0x01 {
-                            (*APP_STATE).left_click_count += 1;
-                            (*APP_STATE).input_count += 1;
-                            println!("Left click");
-                        } else if vk == 0x02 {
-                            (*APP_STATE).right_click_count += 1;
-                            (*APP_STATE).input_count += 1;
-                            println!("Right click");
-                        } else {
-                            (*APP_STATE).key_count += 1;
-                            (*APP_STATE).input_count += 1;
-                            println!("Key: 0x{:02X}", vk);
-                        }
-                    }
-
-                    PREV_KEY_STATES[vk as usize] = state;
-                }
-                try_save_state();
-            }
+            try_save_state();
             0
         }
         WM_INPUT => {
             if !APP_STATE.is_null() {
+                let before = (*APP_STATE).input_count;
                 process_raw_input(lp, &mut *APP_STATE);
-                let _ = InvalidateRect(hwnd, ptr::null(), 1);
-                try_save_state();
+                if (*APP_STATE).input_count != before {
+                    let _ = InvalidateRect(hwnd, ptr::null(), 0);
+                    try_save_state();
+                }
             }
             0
         }
@@ -366,6 +400,10 @@ pub fn run() {
         }
 
         APP_STATE = Box::into_raw(Box::new(state));
+        WINDOW_HANDLE = hwnd;
+
+        MOUSE_HOOK = SetWindowsHookExW(WH_MOUSE_LL, mouse_hook_proc, inst, 0);
+        KEYBOARD_HOOK = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_hook_proc, inst, 0);
 
         let dev = RAWINPUTDEVICE {
             usUsagePage: 0x01,
@@ -391,6 +429,12 @@ pub fn run() {
         let _ = Box::from_raw(APP_STATE);
         if !LAST_SAVE.is_null() {
             let _ = Box::from_raw(LAST_SAVE);
+        }
+        if !MOUSE_HOOK.is_null() {
+            UnhookWindowsHookEx(MOUSE_HOOK);
+        }
+        if !KEYBOARD_HOOK.is_null() {
+            UnhookWindowsHookEx(KEYBOARD_HOOK);
         }
     }
 

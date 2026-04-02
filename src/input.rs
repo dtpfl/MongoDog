@@ -147,8 +147,6 @@ pub fn process_raw_input(lparam: isize, state: &mut State) {
                 let k = &raw.data.keyboard;
                 let vk = k.v_key;
 
-                println!("Key pressed: 0x{:02X} ({})", vk, vk);
-
                 state.key_count += 1;
                 state.input_count += 1;
 
