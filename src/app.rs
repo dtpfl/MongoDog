@@ -9,6 +9,7 @@ const WM_PAINT: u32 = 0x000F;
 const WM_MOVE: u32 = 0x0003;
 const WM_INPUT: u32 = 0x00FF;
 const WM_TIMER: u32 = 0x0113;
+const WM_NCHITTEST: u32 = 0x0084;
 const SAVE_INTERVAL_MS: u32 = 10000;
 const TIMER_ID: usize = 1;
 
@@ -74,6 +75,7 @@ unsafe extern "system" {
         iPitchAndFamily: u32,
         lpszFace: *const u16,
     ) -> *mut std::ffi::c_void;
+    fn DeleteObject(hObject: *mut std::ffi::c_void) -> i32;
     fn SelectObject(
         hdc: *mut std::ffi::c_void,
         hObject: *mut std::ffi::c_void,
@@ -105,14 +107,13 @@ unsafe extern "system" {
         wparam: isize,
         lparam: isize,
     ) -> isize;
-    fn SetWindowPos(
+    fn GetWindowLongW(hwnd: *mut std::ffi::c_void, nIndex: i32) -> isize;
+    fn SetWindowLongW(hwnd: *mut std::ffi::c_void, nIndex: i32, dwNewLong: isize) -> i32;
+    fn SetLayeredWindowAttributes(
         hwnd: *mut std::ffi::c_void,
-        hwndInsertAfter: *mut std::ffi::c_void,
-        x: i32,
-        y: i32,
-        cx: i32,
-        cy: i32,
-        uFlags: u32,
+        crKey: u32,
+        bAlpha: u8,
+        dwFlags: u32,
     ) -> i32;
     fn CreateSolidBrush(crColor: u32) -> *mut std::ffi::c_void;
     fn FillRect(
@@ -120,7 +121,6 @@ unsafe extern "system" {
         lprc: *const std::ffi::c_void,
         hbr: *mut std::ffi::c_void,
     ) -> i32;
-    fn GetAsyncKeyState(vKey: i32) -> i16;
 }
 
 #[repr(C)]
@@ -150,6 +150,14 @@ struct MSG {
 }
 
 #[repr(C)]
+struct RAWINPUTDEVICE {
+    usUsagePage: u16,
+    usUsage: u16,
+    dwFlags: u32,
+    hwndTarget: *mut std::ffi::c_void,
+}
+
+#[repr(C)]
 struct PAINTSTRUCT {
     hdc: *mut std::ffi::c_void,
     fErase: i32,
@@ -160,14 +168,6 @@ struct PAINTSTRUCT {
     fRestore: i32,
     fIncUpdate: i32,
     rgbReserved: [u8; 32],
-}
-
-#[repr(C)]
-struct RAWINPUTDEVICE {
-    usUsagePage: u16,
-    usUsage: u16,
-    dwFlags: u32,
-    hwndTarget: *mut std::ffi::c_void,
 }
 
 fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -195,6 +195,9 @@ static mut MOUSE_HOOK: *mut std::ffi::c_void = ptr::null_mut();
 static mut KEYBOARD_HOOK: *mut std::ffi::c_void = ptr::null_mut();
 static mut WINDOW_HANDLE: *mut std::ffi::c_void = ptr::null_mut();
 static mut HELD_KEYS: [bool; 256] = [false; 256];
+
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_LAYERED: u32 = 0x00080000;
 
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: isize, lparam: isize) -> isize {
     if code >= 0 {
@@ -273,9 +276,9 @@ fn draw(hwnd: *mut std::ffi::c_void) {
         let mut ps: PAINTSTRUCT = mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
 
-        let brush = CreateSolidBrush(rgb(255, 255, 255));
-        let mut rect = [0i32, 0, 400, 200];
-        FillRect(hdc, &rect as *const _ as _, brush);
+        let brush = CreateSolidBrush(rgb(30, 30, 30));
+        let bg_rect = [0i32, 0, 400, 200];
+        FillRect(hdc, &bg_rect as *const _ as _, brush);
 
         let font = CreateFontW(
             48,
@@ -293,13 +296,26 @@ fn draw(hwnd: *mut std::ffi::c_void) {
             0,
             "Arial\0".as_ptr() as _,
         );
-        SelectObject(hdc, font);
+        if !font.is_null() {
+            SelectObject(hdc, font);
+        }
         SetBkMode(hdc, 1);
-        SetTextColor(hdc, rgb(0, 0, 0));
+        SetTextColor(hdc, rgb(0, 255, 0));
 
-        let mut rect = [10i32, 10, 400, 100];
-        DrawTextW(hdc, wide.as_mut_ptr(), -1, &mut rect as *mut _ as _, 0);
+        let mut text_rect = [10i32, 10, 400, 100];
+        DrawTextW(hdc, wide.as_mut_ptr(), -1, &mut text_rect as *mut _ as _, 0);
 
+        let alt_f4 = "Alt+F4\0".encode_utf16().collect::<Vec<u16>>();
+        let mut alt_rect = [280i32, 10, 400, 40];
+        DrawTextW(
+            hdc,
+            alt_f4.as_ptr() as *mut u16,
+            -1,
+            &mut alt_rect as *mut _ as _,
+            0,
+        );
+
+        DeleteObject(brush);
         EndPaint(hwnd, &ps);
     }
 }
@@ -323,6 +339,7 @@ unsafe extern "system" fn wnd_proc(
             draw(hwnd);
             0
         }
+        WM_NCHITTEST => 2,
         WM_MOVE => {
             if !APP_STATE.is_null() {
                 (*APP_STATE).window_x = (lp & 0xFFFF) as i32;
@@ -379,10 +396,10 @@ pub fn run() {
         let saved_y = state.window_y;
 
         let hwnd = CreateWindowExW(
-            0x100,
+            0,
             CLASS_NAME.as_ptr(),
             TITLE_STR.as_ptr(),
-            0x00CF0000,
+            0x80000000 | 0x00000000,
             saved_x,
             saved_y,
             400,
@@ -398,6 +415,10 @@ pub fn run() {
             println!("CreateWindowExW failed! Error: {}", err);
             return;
         }
+
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_LAYERED as isize);
+        SetLayeredWindowAttributes(hwnd, 0, 220, 2);
 
         APP_STATE = Box::into_raw(Box::new(state));
         WINDOW_HANDLE = hwnd;
