@@ -42,6 +42,16 @@ pub fn scale_factor_of(scale: u8) -> f32 {
     }
 }
 
+#[inline]
+pub fn effective_scale(scale: u8, dpi: u32) -> f32 {
+    scale_factor_of(scale) * (dpi.clamp(72, 384) as f32 / 96.0)
+}
+
+#[inline]
+pub fn ui_pixel_scale(dpi: u32) -> i32 {
+    if dpi >= 168 { 2 } else { 1 }
+}
+
 pub fn squad_grid_dims(total_cats: usize, mp_layout: u8) -> (i32, i32) {
     let n = total_cats.clamp(1, 4) as i32;
     if n == 1 {
@@ -53,8 +63,15 @@ pub fn squad_grid_dims(total_cats: usize, mp_layout: u8) -> (i32, i32) {
     }
 }
 
-pub fn squad_area_size(scale: u8, total_cats: usize, mp_layout: u8, show_top_bar: bool) -> (i32, i32) {
-    let s = scale_factor_of(scale);
+pub fn squad_area_size(
+    scale: u8,
+    dpi: u32,
+    total_cats: usize,
+    mp_layout: u8,
+    show_top_bar: bool,
+) -> (i32, i32) {
+    let s = effective_scale(scale, dpi);
+    let ui_s = ui_pixel_scale(dpi);
     let (cols, rows) = squad_grid_dims(total_cats, mp_layout);
     let cat_h = (BASE_H as f32 * s + 0.5) as i32;
     let w = if cols == 1 {
@@ -62,52 +79,67 @@ pub fn squad_area_size(scale: u8, total_cats: usize, mp_layout: u8, show_top_bar
     } else {
         (((cols - 1) * MULTI_STEP_W + BASE_W) as f32 * s + 0.5) as i32
     };
-    let top_h = if show_top_bar { TOP_BAR_H } else { 0 };
+    let top_h = if show_top_bar { TOP_BAR_H * ui_s } else { 0 };
     (w, top_h + rows * cat_h)
 }
 
 pub fn window_pixel_size(
     scale: u8,
+    dpi: u32,
     total_cats: usize,
     mp_layout: u8,
     show_top_bar: bool,
     drawer_open: bool,
 ) -> (i32, i32) {
-    let (sw, sh) = squad_area_size(scale, total_cats, mp_layout, show_top_bar);
+    let ui_s = ui_pixel_scale(dpi);
+    let (sw, sh) = squad_area_size(scale, dpi, total_cats, mp_layout, show_top_bar);
     if drawer_open {
-        (sw.max(220), sh + DRAWER_H)
+        (sw.max(220 * ui_s), sh + DRAWER_H * ui_s)
     } else {
         (sw, sh)
     }
 }
 
-fn drawer_origin(win_w: i32, squad_h: i32) -> (i32, i32, i32) {
-    let dw = win_w.min(256).max(216).min(win_w);
-    let dx = (win_w - dw) / 2;
-    let dy = squad_h + 2;
+/// Returns `(dx_px, dy_px, dw_logical)` for the customizer drawer.
+fn drawer_origin(win_w: i32, squad_h: i32, ui_s: i32) -> (i32, i32, i32) {
+    let avail_logical = (win_w / ui_s).max(216);
+    let dw = avail_logical.min(256).max(216);
+    let dx = (win_w - dw * ui_s) / 2;
+    let dy = squad_h + 2 * ui_s;
     (dx, dy, dw)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn hit_test_ui(
     px: i32,
     py: i32,
     win_w: i32,
     scale: u8,
+    dpi: u32,
     total_cats: usize,
     mp_layout: u8,
     show_top_bar: bool,
     drawer_open: bool,
 ) -> DrawerHit {
-    if show_top_bar && py >= 1 && py <= TOP_BAR_H && px >= win_w / 2 - 80 && px <= win_w / 2 + 80 {
+    let ui_s = ui_pixel_scale(dpi);
+    if show_top_bar
+        && py >= ui_s
+        && py <= TOP_BAR_H * ui_s
+        && px >= win_w / 2 - 80 * ui_s
+        && px <= win_w / 2 + 80 * ui_s
+    {
         return DrawerHit::LobbyBadge;
     }
     if !drawer_open {
         return DrawerHit::None;
     }
-    let (_, squad_h) = squad_area_size(scale, total_cats, mp_layout, show_top_bar);
-    let (dx, dy, dw) = drawer_origin(win_w, squad_h);
-    let x = px - dx;
-    let y = py - dy;
+    let (_, squad_h) = squad_area_size(scale, dpi, total_cats, mp_layout, show_top_bar);
+    let (dx, dy, dw) = drawer_origin(win_w, squad_h, ui_s);
+    if px < dx || py < dy {
+        return DrawerHit::None;
+    }
+    let x = (px - dx) / ui_s;
+    let y = (py - dy) / ui_s;
     if x < 4 || x >= dw - 4 || y < 0 || y >= DRAWER_H - 4 {
         return DrawerHit::None;
     }
@@ -423,30 +455,33 @@ fn paw_color(cfg: CatConfig) -> Rgb {
 }
 
 /// Render 1 to 4 cats (local player + up to 3 connected multiplayer friends) + optional lobby bar & customizer!
+#[allow(clippy::too_many_arguments)]
 pub fn render_frame(
     canvas: &mut Canvas,
     state: &State,
     anim: &InputAnim,
     net: &NetSession,
+    dpi: u32,
     now: u64,
     drawer_open: bool,
     hover_hit: DrawerHit,
 ) {
     canvas.clear();
 
-    let s = scale_factor_of(state.cat.scale);
+    let s = effective_scale(state.cat.scale, dpi);
+    let ui_s = ui_pixel_scale(dpi);
     let total_cats = net.total_cats();
     let show_top_bar = net.is_active() || net.active_toast(now).is_some();
-    let (squad_w, squad_h) = squad_area_size(state.cat.scale, total_cats, state.mp_layout, show_top_bar);
+    let (squad_w, squad_h) = squad_area_size(state.cat.scale, dpi, total_cats, state.mp_layout, show_top_bar);
     let base_x_off = ((canvas.width - squad_w) as f32 * 0.5).max(0.0);
-    let top_h = if show_top_bar { TOP_BAR_H } else { 0 };
+    let top_h = if show_top_bar { TOP_BAR_H * ui_s } else { 0 };
     let (cols, _) = squad_grid_dims(total_cats, state.mp_layout);
     let step_x = if cols > 1 { MULTI_STEP_W as f32 * s } else { 0.0 };
     let step_y = BASE_H as f32 * s;
     let show_names = net.is_active();
 
     if show_top_bar {
-        draw_lobby_bar(canvas, net, now, hover_hit == DrawerHit::LobbyBadge);
+        draw_lobby_bar(canvas, net, ui_s, now, hover_hit == DrawerHit::LobbyBadge);
     }
 
     // Slot 0: Local player
@@ -456,6 +491,7 @@ pub fn render_frame(
         anim,
         now,
         s,
+        ui_s,
         base_x_off,
         top_h as f32,
         state.input_count,
@@ -485,6 +521,7 @@ pub fn render_frame(
                 &p.anim,
                 now,
                 s,
+                ui_s,
                 ox,
                 oy,
                 p.input_count,
@@ -501,7 +538,7 @@ pub fn render_frame(
     }
 
     if drawer_open {
-        draw_customizer_drawer(canvas, state, squad_h, hover_hit);
+        draw_customizer_drawer(canvas, state, squad_h, ui_s, hover_hit);
     }
 }
 
@@ -512,6 +549,7 @@ fn render_single_cat(
     anim: &InputAnim,
     now: u64,
     s: f32,
+    ui_s: i32,
     x_off_px: f32,
     y_off_px: f32,
     input_count: u64,
@@ -649,6 +687,7 @@ fn render_single_cat(
         draw_counter_pill(
             canvas,
             s,
+            ui_s,
             x_off_px,
             y_off_px,
             input_count,
@@ -663,7 +702,7 @@ fn render_single_cat(
     }
 }
 
-fn draw_lobby_bar(canvas: &mut Canvas, net: &NetSession, now: u64, hovered: bool) {
+fn draw_lobby_bar(canvas: &mut Canvas, net: &NetSession, ui_s: i32, now: u64, hovered: bool) {
     let mut buf = [0u8; 40];
     let text: &[u8] = if let Some(toast) = net.active_toast(now) {
         toast
@@ -698,26 +737,27 @@ fn draw_lobby_bar(canvas: &mut Canvas, net: &NetSession, now: u64, hovered: bool
     }
 
     let ui = DrawCtx { scale: 1.0, x_off_px: 0.0, y_off_px: 0.0, flip_w: 0.0 };
-    let tw = text_width(text, 1);
-    let pill_w = (tw + 26).max(86);
+    let tw = text_width(text, ui_s);
+    let pill_w = (tw + 26 * ui_s).max(86 * ui_s);
     let cx = canvas.width / 2;
-    let cy = 9;
+    let cy = 9 * ui_s;
     let bg = if hovered { Rgb::new(36, 42, 62) } else { Rgb::new(22, 24, 34) };
     let border = if net.mode == NetMode::Joining {
         Rgb::new(236, 178, 72)
     } else {
         Rgb::new(82, 162, 146)
     };
-    ui.rbox(canvas, cx as f32, cy as f32, pill_w as f32 * 0.5, 7.5, 7.5, 1.0, 0.0, bg, border, 1.1, 0.96);
+    let hy = 7.5 * ui_s as f32;
+    ui.rbox(canvas, cx as f32, cy as f32, pill_w as f32 * 0.5, hy, hy, 1.0, 0.0, bg, border, 1.1 * ui_s as f32, 0.96);
 
     let dot_col = match net.mode {
         NetMode::Hosting | NetMode::Joined => Rgb::new(86, 244, 166),
         NetMode::Joining => Rgb::new(250, 198, 72),
         NetMode::Solo => Rgb::new(140, 192, 255),
     };
-    let dot_x = cx - pill_w / 2 + 9;
-    ui.circle(canvas, dot_x as f32, cy as f32, 2.3, dot_col, dot_col, 0.0, 1.0);
-    draw_text(canvas, dot_x + 7, cy - 3, text, 1, Rgb::new(236, 244, 255), 1.0);
+    let dot_x = cx - pill_w / 2 + 9 * ui_s;
+    ui.circle(canvas, dot_x as f32, cy as f32, 2.3 * ui_s as f32, dot_col, dot_col, 0.0, 1.0);
+    draw_text(canvas, dot_x + 7 * ui_s, cy - (7 * ui_s) / 2, text, ui_s, Rgb::new(236, 244, 255), 1.0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1253,6 +1293,7 @@ fn draw_paws(
 fn draw_counter_pill(
     canvas: &mut Canvas,
     s: f32,
+    ui_s: i32,
     x_off_px: f32,
     y_off_px: f32,
     input_count: u64,
@@ -1295,14 +1336,14 @@ fn draw_counter_pill(
     }
 
     let ui = DrawCtx { scale: 1.0, x_off_px: 0.0, y_off_px: 0.0, flip_w: 0.0 };
-    let font_px = if s >= 1.25 && name.is_empty() { 2 } else { 1 };
+    let font_px = if (s >= 1.25 && name.is_empty()) || ui_s >= 2 { 2 } else { 1 };
     let name_w = text_width(name, font_px);
     let num_w = text_width(num_text, font_px);
     let gap = if !name.is_empty() && !num_text.is_empty() { 7 * font_px } else { 0 };
     let tw = name_w + gap + num_w;
     let pad_x = if font_px == 2 { 16 } else { 11 };
     let dot_space = if font_px == 2 { 14 } else { 9 };
-    let pill_w_px = (tw + pad_x * 2 + dot_space).max(54);
+    let pill_w_px = (tw + pad_x * 2 + dot_space).max(54 * font_px);
     let pill_h_px = if font_px == 2 { 22 } else { 16 };
     let cx_px = (x_off_px + BASE_W as f32 * s * 0.5) as i32;
     let cy_px = (y_off_px + BASE_H as f32 * s - (pill_h_px as f32 * 0.5) - 2.0) as i32;
@@ -1328,16 +1369,16 @@ fn draw_counter_pill(
     }
 }
 
-fn draw_customizer_drawer(canvas: &mut Canvas, state: &State, squad_h: i32, hover: DrawerHit) {
+fn draw_customizer_drawer(canvas: &mut Canvas, state: &State, squad_h: i32, ui_s: i32, hover: DrawerHit) {
     let cfg = state.cat;
-    let (dx, dy, dw) = drawer_origin(canvas.width, squad_h);
+    let (dx, dy, dw) = drawer_origin(canvas.width, squad_h, ui_s);
     let dh = DRAWER_H - 4;
-    let ui = DrawCtx { scale: 1.0, x_off_px: 0.0, y_off_px: 0.0, flip_w: 0.0 };
+    let ui = DrawCtx { scale: ui_s as f32, x_off_px: dx as f32, y_off_px: dy as f32, flip_w: 0.0 };
 
     ui.rbox(
         canvas,
-        (dx + dw / 2) as f32,
-        (dy + dh / 2) as f32,
+        (dw / 2) as f32,
+        (dh / 2) as f32,
         (dw - 10) as f32 * 0.5,
         (dh - 2) as f32 * 0.5,
         9.0,
@@ -1349,12 +1390,12 @@ fn draw_customizer_drawer(canvas: &mut Canvas, state: &State, squad_h: i32, hove
         1.0,
     );
 
-    draw_text(canvas, dx + 12, dy + 8, b"CAT CUSTOMIZER", 1, Rgb::new(150, 212, 255), 1.0);
+    draw_text(canvas, dx + 12 * ui_s, dy + 8 * ui_s, b"CAT CUSTOMIZER", ui_s, Rgb::new(150, 212, 255), 1.0);
     let x_col = if hover == DrawerHit::Done { Rgb::new(255, 118, 134) } else { Rgb::new(160, 170, 194) };
-    draw_text(canvas, dx + dw - 20, dy + 8, b"X", 1, x_col, 1.0);
+    draw_text(canvas, dx + (dw - 20) * ui_s, dy + 8 * ui_s, b"X", ui_s, x_col, 1.0);
 
     let div_col = Rgb::new(66, 74, 98);
-    ui.rbox(canvas, (dx + dw / 2) as f32, (dy + 20) as f32, (dw - 22) as f32 * 0.5, 0.5, 0.0, 1.0, 0.0, div_col, div_col, 0.0, 0.85);
+    ui.rbox(canvas, (dw / 2) as f32, 20.0, (dw - 22) as f32 * 0.5, 0.5, 0.0, 1.0, 0.0, div_col, div_col, 0.0, 0.85);
 
     let preset_name: &[u8] = match cfg.matching_preset() {
         Some(i) => PRESETS[i].name,
@@ -1377,10 +1418,10 @@ fn draw_customizer_drawer(canvas: &mut Canvas, state: &State, squad_h: i32, hove
         (b"SIZE", SCALE_NAMES[(cfg.scale % SCALE_COUNT) as usize], None),
     ];
 
-    let row_y0 = dy + 23;
+    let row_y0 = 23;
     let row_h = 14;
-    let prev_x = dx + 78;
-    let next_x = dx + dw - 18;
+    let prev_x = 78;
+    let next_x = dw - 18;
     let hi_col = Rgb::new(46, 54, 78);
 
     let mut i = 0u8;
@@ -1391,7 +1432,7 @@ fn draw_customizer_drawer(canvas: &mut Canvas, state: &State, squad_h: i32, hove
         if hover == DrawerHit::RowPrev(i) || hover == DrawerHit::RowNext(i) {
             ui.rbox(
                 canvas,
-                (dx + dw / 2) as f32,
+                (dw / 2) as f32,
                 (ry + row_h / 2) as f32,
                 (dw - 20) as f32 * 0.5,
                 (row_h as f32) * 0.45,
@@ -1405,18 +1446,18 @@ fn draw_customizer_drawer(canvas: &mut Canvas, state: &State, squad_h: i32, hove
             );
         }
 
-        draw_text(canvas, dx + 12, ry + 3, label, 1, Rgb::new(152, 162, 188), 1.0);
+        draw_text(canvas, dx + 12 * ui_s, dy + (ry + 3) * ui_s, label, ui_s, Rgb::new(152, 162, 188), 1.0);
         let prev_col = if hover == DrawerHit::RowPrev(i) { Rgb::new(112, 244, 186) } else { Rgb::new(190, 200, 224) };
         let next_col = if hover == DrawerHit::RowNext(i) { Rgb::new(112, 244, 186) } else { Rgb::new(190, 200, 224) };
-        draw_text(canvas, prev_x, ry + 3, b"<", 1, prev_col, 1.0);
-        draw_text(canvas, next_x, ry + 3, b">", 1, next_col, 1.0);
+        draw_text(canvas, dx + prev_x * ui_s, dy + (ry + 3) * ui_s, b"<", ui_s, prev_col, 1.0);
+        draw_text(canvas, dx + next_x * ui_s, dy + (ry + 3) * ui_s, b">", ui_s, next_col, 1.0);
 
-        let mut val_x = dx + 92;
+        let mut val_x = 92;
         if let Some(sw) = swatch {
             ui.circle(canvas, (val_x + 4) as f32, (ry + 6) as f32, 3.6, sw, Rgb::new(210, 218, 238), 0.8, 1.0);
             val_x += 12;
         }
-        draw_text(canvas, val_x, ry + 3, val, 1, Rgb::new(242, 246, 255), 1.0);
+        draw_text(canvas, dx + val_x * ui_s, dy + (ry + 3) * ui_s, val, ui_s, Rgb::new(242, 246, 255), 1.0);
         i += 1;
     }
 
@@ -1426,7 +1467,7 @@ fn draw_customizer_drawer(canvas: &mut Canvas, state: &State, squad_h: i32, hove
     let b1_w = (inner_w * 44) / 100;
     let b2_w = (inner_w * 26) / 100;
     let b3_w = inner_w - b1_w - b2_w - 8;
-    let x1 = dx + 10;
+    let x1 = 10;
     let x2 = x1 + b1_w + 4;
     let x3 = x2 + b2_w + 4;
 
@@ -1438,7 +1479,7 @@ fn draw_customizer_drawer(canvas: &mut Canvas, state: &State, squad_h: i32, hove
     for (bx, bw, label, bg, target) in btns {
         let fill = if hover == target { bg.lighten(0.16) } else { bg };
         ui.rbox(canvas, (bx + bw / 2) as f32, (fy + fh / 2) as f32, bw as f32 * 0.5, fh as f32 * 0.5, 5.0, 1.0, 0.0, fill, fill, 0.0, 1.0);
-        let tw = text_width(label, 1);
-        draw_text(canvas, bx + (bw - tw) / 2, fy + (fh - 7) / 2, label, 1, Rgb::new(250, 252, 255), 1.0);
+        let tw = text_width(label, ui_s);
+        draw_text(canvas, dx + bx * ui_s + (bw * ui_s - tw) / 2, dy + fy * ui_s + (fh * ui_s - 7 * ui_s) / 2, label, ui_s, Rgb::new(250, 252, 255), 1.0);
     }
 }

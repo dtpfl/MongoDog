@@ -57,6 +57,8 @@ pub struct RemotePeer {
     pub last_slap_l: u8,
     pub last_slap_r: u8,
     pub has_synced_slap: bool,
+    pub last_rx_seq: u32,
+    pub has_rx_seq: bool,
     pub last_rx_tick: u64,
 }
 
@@ -94,6 +96,8 @@ impl RemotePeer {
             last_slap_l: 0,
             last_slap_r: 0,
             has_synced_slap: false,
+            last_rx_seq: 0,
+            has_rx_seq: false,
             last_rx_tick: 0,
         }
     }
@@ -155,6 +159,8 @@ pub struct NetSession {
 
     pub peers: [RemotePeer; MAX_REMOTE_PEERS],
     pub tx_seq: u32,
+    pub host_last_rx_seq: u32,
+    pub has_host_rx_seq: bool,
     pub last_tx_tick: u64,
     pub last_host_rx_tick: u64,
     upnp: UpnpMapping,
@@ -197,6 +203,8 @@ impl NetSession {
             host_locked: false,
             peers: [RemotePeer::empty(), RemotePeer::empty(), RemotePeer::empty()],
             tx_seq: 1,
+            host_last_rx_seq: 0,
+            has_host_rx_seq: false,
             last_tx_tick: 0,
             last_host_rx_tick: 0,
             upnp: UpnpMapping::empty(),
@@ -320,6 +328,8 @@ impl NetSession {
         self.upnp_ok = false;
         self.has_ext_ip = false;
         self.host_locked = false;
+        self.has_host_rx_seq = false;
+        self.host_last_rx_seq = 0;
         self.lobby_code_len = 0;
         let mut i = 0;
         while i < MAX_REMOTE_PEERS {
@@ -385,18 +395,24 @@ impl NetSession {
             }
         }
 
-        // Generate 48-bit random lobby auth/encryption key
-        let mut rng = (now as u32) ^ rng_seed ^ ((actual_port as u32) << 16) ^ 0x51F7_C3A1;
-        let r1 = next_rng(&mut rng);
-        let r2 = next_rng(&mut rng);
-        let key = [
-            (r1 & 0xFF) as u8,
-            ((r1 >> 8) & 0xFF) as u8,
-            ((r1 >> 16) & 0xFF) as u8,
-            ((r1 >> 24) & 0xFF) as u8,
-            (r2 & 0xFF) as u8,
-            ((r2 >> 8) & 0xFF) as u8,
-        ];
+        // Generate 48-bit cryptographically secure random lobby auth/encryption key via OS CSPRNG
+        let mut key = [0u8; 6];
+        if !fill_csprng(&mut key) {
+            let mut rng = (now as u32)
+                ^ GetCurrentProcessId().wrapping_mul(0x9E37_79B9)
+                ^ rng_seed
+                ^ ((actual_port as u32) << 16);
+            let r1 = next_rng(&mut rng);
+            let r2 = next_rng(&mut rng);
+            key = [
+                (r1 & 0xFF) as u8,
+                ((r1 >> 8) & 0xFF) as u8,
+                ((r1 >> 16) & 0xFF) as u8,
+                ((r1 >> 24) & 0xFF) as u8,
+                (r2 & 0xFF) as u8,
+                ((r2 >> 8) & 0xFF) as u8,
+            ];
+        }
 
         let code = LobbyCode {
             ext_ip,
@@ -614,7 +630,7 @@ impl NetSession {
             }
             count += 1;
 
-            let Some((pkt_type, slot, payload)) = parse_wire_packet(&pkt, &self.key) else {
+            let Some((pkt_type, slot, seq, payload)) = parse_wire_packet(&pkt, &self.key) else {
                 continue; // Silently drop unauthenticated / malformed traffic
             };
 
@@ -622,6 +638,7 @@ impl NetSession {
                 NetMode::Hosting => {
                     if self.handle_host_packet(
                         pkt_type,
+                        seq,
                         from,
                         &payload,
                         local_cat,
@@ -634,7 +651,7 @@ impl NetSession {
                     }
                 }
                 NetMode::Joining | NetMode::Joined => {
-                    if self.handle_guest_packet(pkt_type, slot, from, &payload, now) {
+                    if self.handle_guest_packet(pkt_type, slot, seq, from, &payload, now) {
                         changed = true;
                     }
                 }
@@ -648,6 +665,7 @@ impl NetSession {
     unsafe fn handle_host_packet(
         &mut self,
         pkt_type: u8,
+        seq: u32,
         from: SOCKADDR_IN,
         payload: &[u8; 44],
         local_cat: CatConfig,
@@ -668,6 +686,17 @@ impl NetSession {
                 break;
             }
             i += 1;
+        }
+
+        // Replay protection for existing peers (allow fresh JOIN to resync seq)
+        if let Some(existing) = idx {
+            if pkt_type != PKT_JOIN && self.peers[existing].has_rx_seq {
+                if !seq_is_newer(seq, self.peers[existing].last_rx_seq) {
+                    return false;
+                }
+            }
+            self.peers[existing].last_rx_seq = seq;
+            self.peers[existing].has_rx_seq = true;
         }
 
         if pkt_type == PKT_LEAVE {
@@ -704,6 +733,8 @@ impl NetSession {
                 self.peers[f].active = true;
                 self.peers[f].slot = (f + 1) as u8;
                 self.peers[f].addr = from;
+                self.peers[f].last_rx_seq = seq;
+                self.peers[f].has_rx_seq = true;
                 self.peers[f].last_rx_tick = now;
                 f
             }
@@ -794,19 +825,20 @@ impl NetSession {
         &mut self,
         pkt_type: u8,
         slot: u8,
+        seq: u32,
         from: SOCKADDR_IN,
         payload: &[u8; 44],
         now: u64,
     ) -> bool {
-        self.last_host_rx_tick = now;
-
         if pkt_type == PKT_WELCOME {
             self.host_locked_addr = from;
             self.host_locked = true;
+            self.host_last_rx_seq = seq;
+            self.has_host_rx_seq = true;
+            self.last_host_rx_tick = now;
             self.my_slot = slot.clamp(1, 3);
             self.mode = NetMode::Joined;
             self.set_status(b"JOINED LOBBY!", now, 3000);
-            // Slot 0 on guest's peer list stores the Host (wire slot 0)
             self.peers[0].active = true;
             self.peers[0].slot = 0;
             apply_payload_to_peer(&mut self.peers[0], payload, now);
@@ -816,6 +848,13 @@ impl NetSession {
         if self.mode != NetMode::Joined {
             return false;
         }
+        // Replay protection against replayed/out-of-order host packets
+        if self.has_host_rx_seq && !seq_is_newer(seq, self.host_last_rx_seq) {
+            return false;
+        }
+        self.host_last_rx_seq = seq;
+        self.has_host_rx_seq = true;
+        self.last_host_rx_tick = now;
 
         if pkt_type == PKT_LEAVE {
             if slot == 0 {
@@ -1022,7 +1061,8 @@ fn pack_state_payload(
     p[32] = flags;
     p[33] = anim.slap_l_seq;
     p[34] = anim.slap_r_seq;
-    p[35] = anim.key_flash_slot;
+    // Privacy: derive cosmetic keyboard/piano LED slot from slap counters (zero virtual-key bits sent!)
+    p[35] = anim.slap_l_seq.wrapping_mul(5).wrapping_add(anim.slap_r_seq.wrapping_mul(3)) % 14;
     p[36] = anim.mouse_btn_flash;
     p[37] = (anim.eye_x * 100.0).clamp(-100.0, 100.0) as i8 as u8;
     p[38] = (anim.eye_y * 100.0).clamp(-100.0, 100.0) as i8 as u8;
@@ -1212,7 +1252,14 @@ pub fn build_wire_packet(
     out[55] = mac[3];
 }
 
-pub fn parse_wire_packet(pkt: &[u8; PKT_LEN], key: &[u8; 6]) -> Option<(u8, u8, [u8; 44])> {
+/// Wrap-around safe RFC 1982 sequence check: returns `true` iff `seq` is strictly newer than `prev`.
+#[inline]
+pub fn seq_is_newer(seq: u32, prev: u32) -> bool {
+    let diff = seq.wrapping_sub(prev);
+    diff != 0 && diff < 0x8000_0000
+}
+
+pub fn parse_wire_packet(pkt: &[u8; PKT_LEN], key: &[u8; 6]) -> Option<(u8, u8, u32, [u8; 44])> {
     if pkt[0] != b'M' || pkt[1] != b'D' {
         return None;
     }
@@ -1239,7 +1286,7 @@ pub fn parse_wire_packet(pkt: &[u8; PKT_LEN], key: &[u8; 6]) -> Option<(u8, u8, 
         }
         blk += 1;
     }
-    Some((pkt_type, slot, payload))
+    Some((pkt_type, slot, seq, payload))
 }
 
 // --- Lobby Code Base32 Encoding / Decoding (Zero Server Lookup!) ---

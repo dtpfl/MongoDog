@@ -12,6 +12,7 @@ pub type HMENU = *mut c_void;
 pub type HCURSOR = *mut c_void;
 pub type HANDLE = *mut c_void;
 pub type HGLOBAL = *mut c_void;
+pub type HMONITOR = *mut c_void;
 pub type SOCKET = usize;
 
 pub const INVALID_SOCKET: SOCKET = usize::MAX;
@@ -26,6 +27,8 @@ pub const WM_MOVE: u32 = 0x0003;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUERYENDSESSION: u32 = 0x0011;
 pub const WM_ENDSESSION: u32 = 0x0016;
+pub const WM_SETTINGCHANGE: u32 = 0x001A;
+pub const WM_DISPLAYCHANGE: u32 = 0x007E;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_SYSKEYDOWN: u32 = 0x0104;
@@ -44,8 +47,12 @@ pub const WM_XBUTTONDOWN: u32 = 0x020B;
 pub const WM_XBUTTONUP: u32 = 0x020C;
 pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const WM_CAPTURECHANGED: u32 = 0x0215;
+pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_APP_INPUT: u32 = 0x8001;
 pub const WM_APP_NET: u32 = 0x8002;
+
+pub const SPI_SETWORKAREA: usize = 0x002F;
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
 pub const CS_DBLCLKS: u32 = 0x0008;
 pub const WS_POPUP: u32 = 0x8000_0000;
@@ -135,6 +142,15 @@ pub struct RECT {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MONITORINFO {
+    pub cbSize: u32,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: u32,
 }
 
 #[repr(C)]
@@ -275,6 +291,11 @@ unsafe extern "system" {
     pub fn GlobalLock(hMem: HGLOBAL) -> *mut c_void;
     pub fn GlobalUnlock(hMem: HGLOBAL) -> i32;
     pub fn GlobalFree(hMem: HGLOBAL) -> HGLOBAL;
+    pub fn LoadLibraryA(lpLibFileName: *const u8) -> HINSTANCE;
+    pub fn FreeLibrary(hLibModule: HINSTANCE) -> i32;
+    pub fn GetProcAddress(hModule: HINSTANCE, lpProcName: *const u8) -> *const c_void;
+    pub fn GetModuleHandleA(lpModuleName: *const u8) -> HINSTANCE;
+    pub fn GetCurrentProcessId() -> u32;
 }
 
 #[link(name = "user32")]
@@ -363,6 +384,8 @@ unsafe extern "system" {
     pub fn SetClipboardData(uFormat: u32, hMem: HANDLE) -> HANDLE;
     pub fn GetClipboardData(uFormat: u32) -> HANDLE;
     pub fn CloseClipboard() -> i32;
+    pub fn MonitorFromRect(lprc: *const RECT, dwFlags: u32) -> HMONITOR;
+    pub fn GetMonitorInfoW(hMonitor: HMONITOR, lpmi: *mut MONITORINFO) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -484,4 +507,88 @@ pub unsafe fn read_ascii_from_clipboard(hwnd: HWND, out: &mut [u8]) -> usize {
     GlobalUnlock(hmem);
     CloseClipboard();
     len
+}
+
+/// Enable Per-Monitor DPI Aware v2 dynamically (0 extra DLLs, safe fallback on older Windows).
+pub unsafe fn enable_per_monitor_dpi_v2() {
+    let u32_mod = GetModuleHandleA(b"user32.dll\0".as_ptr());
+    if u32_mod.is_null() {
+        return;
+    }
+    let p = GetProcAddress(u32_mod, b"SetProcessDpiAwarenessContext\0".as_ptr());
+    if !p.is_null() {
+        let f: unsafe extern "system" fn(*mut c_void) -> i32 = core::mem::transmute(p);
+        let _ = f((-4isize) as *mut c_void); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    } else {
+        let p2 = GetProcAddress(u32_mod, b"SetProcessDPIAware\0".as_ptr());
+        if !p2.is_null() {
+            let f2: unsafe extern "system" fn() -> i32 = core::mem::transmute(p2);
+            let _ = f2();
+        }
+    }
+}
+
+pub unsafe fn get_window_dpi(hwnd: HWND) -> u32 {
+    let u32_mod = GetModuleHandleA(b"user32.dll\0".as_ptr());
+    if !u32_mod.is_null() {
+        let p = GetProcAddress(u32_mod, b"GetDpiForWindow\0".as_ptr());
+        if !p.is_null() {
+            let f: unsafe extern "system" fn(HWND) -> u32 = core::mem::transmute(p);
+            let d = f(hwnd);
+            if d >= 72 && d <= 480 {
+                return d;
+            }
+        }
+    }
+    96
+}
+
+/// Clamp `(x, y)` of a `w x h` window strictly inside the nearest physical monitor's work area.
+/// Handles L-shaped multi-monitor setups, resolution changes, monitor unplugs, and taskbar bounds.
+pub unsafe fn clamp_to_nearest_monitor(x: &mut i32, y: &mut i32, w: i32, h: i32) -> bool {
+    let rc = RECT {
+        left: *x,
+        top: *y,
+        right: *x + w,
+        bottom: *y + h,
+    };
+    let mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    if mon.is_null() {
+        return false;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT::default(),
+        rcWork: RECT::default(),
+        dwFlags: 0,
+    };
+    if GetMonitorInfoW(mon, &mut mi) == 0 {
+        return false;
+    }
+    let wr = mi.rcWork;
+    let max_x = (wr.right - w).max(wr.left);
+    let max_y = (wr.bottom - h).max(wr.top);
+    let nx = (*x).clamp(wr.left, max_x);
+    let ny = (*y).clamp(wr.top, max_y);
+    let changed = nx != *x || ny != *y;
+    *x = nx;
+    *y = ny;
+    changed
+}
+
+/// Fill `buf` using Windows OS CSPRNG (`advapi32!SystemFunction036` / `RtlGenRandom`).
+/// Loaded on-demand only when creating a lobby (0 extra startup RAM / DLL imports when solo!).
+pub unsafe fn fill_csprng(buf: &mut [u8]) -> bool {
+    let adv = LoadLibraryA(b"advapi32.dll\0".as_ptr());
+    if adv.is_null() {
+        return false;
+    }
+    let mut ok = false;
+    let p = GetProcAddress(adv, b"SystemFunction036\0".as_ptr());
+    if !p.is_null() {
+        let f: unsafe extern "system" fn(*mut u8, u32) -> u8 = core::mem::transmute(p);
+        ok = f(buf.as_mut_ptr(), buf.len() as u32) != 0;
+    }
+    FreeLibrary(adv);
+    ok
 }

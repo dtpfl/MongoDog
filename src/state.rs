@@ -480,22 +480,7 @@ impl State {
 
     pub fn clamp_to_virtual_screen(&mut self) {
         unsafe {
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            if vw > 100 && vh > 100 {
-                let min_x = vx - 80;
-                let max_x = vx + vw - 80;
-                let min_y = vy - 40;
-                let max_y = vy + vh - 60;
-                if self.window_x < min_x || self.window_x > max_x {
-                    self.window_x = vx + vw - 280;
-                }
-                if self.window_y < min_y || self.window_y > max_y {
-                    self.window_y = vy + vh - 220;
-                }
-            }
+            let _ = clamp_to_nearest_monitor(&mut self.window_x, &mut self.window_y, 220, 160);
         }
     }
 }

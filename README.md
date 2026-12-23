@@ -12,7 +12,7 @@ Most desktop pets ship a full game engine or web browser (50–250 MB binary, 10
 
 | Metric | MongoDog |
 |---|---|
-| **Binary size** | **~87 KB** standalone `.exe` (no DLLs, no assets, no CRT) |
+| **Binary size** | **~88 KB** standalone `.exe` (no DLLs, no assets, no CRT) |
 | **Idle RAM** | **~300 KB** working set (`~1.2 MB` private commit) |
 | **Idle CPU** | **0.0%** (animation timer stops completely when paws settle) |
 | **External dependencies** | **0** crates (only system `kernel32`, `user32`, `gdi32`, `imm32`, `ws2_32`) |
@@ -65,9 +65,10 @@ Hang out on screen with up to **3 friends** (4 cats total) in a **Horizontal Row
 
 ### Privacy & Architecture
 - **No external servers ever contacted** — zero Google, zero Cloudflare, zero STUN, zero relays.
-- **Encrypted & authenticated UDP** — each lobby generates a fresh 48-bit secret key embedded into the `MDOG-...` lobby code; every 56-byte UDP packet is encrypted and MAC-verified (unauthenticated packets are dropped silently).
-- **Never transmits typed text/keys** — only paw slaps, click/scroll state, quantized eye direction, counter, name tag, and the 16-byte `CatConfig`.
+- **OS CSPRNG + Encrypted, Replay-Protected UDP** — each lobby generates a fresh 48-bit key using Windows CSPRNG (`RtlGenRandom`), embeds it into the `MDOG-...` lobby code, and every 56-byte UDP packet is encrypted, MAC-verified, and sequence-checked against replays.
+- **Zero key-identity leakage** — never transmits typed characters or virtual keycodes; only paw slaps, click/scroll state, quantized eye direction, counter, name tag, and the 16-byte `CatConfig`.
 - **Event-driven (`WSAAsyncSelect`)** — zero background threads, zero polling loops.
+- **Multi-monitor & Per-Monitor DPI v2** — crisp native vector rendering on mixed 1080p/1440p/4K monitors (`WM_DPICHANGED`) and automatic work-area clamping on monitor unplug or resolution changes (`WM_DISPLAYCHANGE`, `MonitorFromRect`).
 
 ### Hosting a Lobby
 1. **Router with UPnP (e.g. FRITZ!Box)** or **LAN / WireGuard / Tailscale / Radmin VPN:**

@@ -209,13 +209,31 @@ mod tests {
 
         // Ciphertext must differ from plaintext
         assert_ne!(&pkt[8..52], &payload[..]);
-        // Valid key decrypts exact payload
-        assert_eq!(parse_wire_packet(&pkt, &key), Some((3, 2, payload)));
+        // Valid key decrypts exact payload + seq
+        assert_eq!(parse_wire_packet(&pkt, &key), Some((3, 2, 12345, payload)));
         // Wrong key is rejected
         assert_eq!(parse_wire_packet(&pkt, &wrong_key), None);
         // Single flipped bit is rejected by MAC
         pkt[20] ^= 0x01;
         assert_eq!(parse_wire_packet(&pkt, &key), None);
+
+        // Replay sequence number validation (including u32 wrap-around)
+        assert!(seq_is_newer(2, 1));
+        assert!(!seq_is_newer(1, 1));
+        assert!(!seq_is_newer(1, 2));
+        assert!(seq_is_newer(0, u32::MAX));
+        assert!(!seq_is_newer(u32::MAX, 0));
+    }
+
+    #[test]
+    fn csprng_fills_random_bytes() {
+        let mut a = [0u8; 6];
+        let mut b = [0u8; 6];
+        unsafe {
+            assert!(crate::win32::fill_csprng(&mut a));
+            assert!(crate::win32::fill_csprng(&mut b));
+        }
+        assert_ne!(a, b);
     }
 
     #[test]
@@ -236,10 +254,10 @@ mod tests {
         let anim = InputAnim::new();
         for layout in [0u8, 1u8] {
             st.mp_layout = layout;
-            let (w, h) = window_pixel_size(1, net.total_cats(), layout, true, false);
+            let (w, h) = window_pixel_size(1, 96, net.total_cats(), layout, true, false);
             let mut pixels = vec![0u32; (w * h) as usize];
             let mut canvas = Canvas { pixels: &mut pixels, width: w, height: h };
-            render_frame(&mut canvas, &st, &anim, &net, 500, false, DrawerHit::None);
+            render_frame(&mut canvas, &st, &anim, &net, 96, 500, false, DrawerHit::None);
             let non_zero = pixels.iter().filter(|&&p| (p >> 24) > 0).count();
             assert!(non_zero > 20_000);
         }
@@ -263,21 +281,36 @@ mod tests {
     }
 
     #[test]
-    fn drawer_hit_test_covers_all_rows_and_buttons() {
-        for scale in 0..SCALE_COUNT {
-            let (w, _) = window_pixel_size(scale, 1, 0, false, true);
-            let (_, squad_h) = squad_area_size(scale, 1, 0, false);
-            let dw = w.min(256).max(216).min(w);
-            let dx = (w - dw) / 2;
-            let dy = squad_h + 2;
-            for row in 0..DRAWER_ROW_COUNT {
-                let ry = dy + 23 + (row as i32) * 14 + 6;
-                assert_eq!(hit_test_ui(dx + 80, ry, w, scale, 1, 0, false, true), DrawerHit::RowPrev(row));
-                assert_eq!(hit_test_ui(dx + dw - 16, ry, w, scale, 1, 0, false, true), DrawerHit::RowNext(row));
+    fn drawer_hit_test_covers_all_rows_and_buttons_across_dpi() {
+        for dpi in [96u32, 144u32, 192u32] {
+            let ui_s = crate::render::ui_pixel_scale(dpi);
+            for scale in 0..SCALE_COUNT {
+                let (w, _) = window_pixel_size(scale, dpi, 1, 0, false, true);
+                let (_, squad_h) = squad_area_size(scale, dpi, 1, 0, false);
+                let dw = (w / ui_s).max(216).min(256);
+                let dx = (w - dw * ui_s) / 2;
+                let dy = squad_h + 2 * ui_s;
+                for row in 0..DRAWER_ROW_COUNT {
+                    let ry = dy + (23 + (row as i32) * 14 + 6) * ui_s;
+                    assert_eq!(
+                        hit_test_ui(dx + 80 * ui_s, ry, w, scale, dpi, 1, 0, false, true),
+                        DrawerHit::RowPrev(row)
+                    );
+                    assert_eq!(
+                        hit_test_ui(dx + (dw - 16) * ui_s, ry, w, scale, dpi, 1, 0, false, true),
+                        DrawerHit::RowNext(row)
+                    );
+                }
+                let fy = dy + (23 + (DRAWER_ROW_COUNT as i32) * 14 + 12) * ui_s;
+                assert_eq!(
+                    hit_test_ui(dx + 25 * ui_s, fy, w, scale, dpi, 1, 0, false, true),
+                    DrawerHit::Random
+                );
+                assert_eq!(
+                    hit_test_ui(dx + (dw - 25) * ui_s, fy, w, scale, dpi, 1, 0, false, true),
+                    DrawerHit::Done
+                );
             }
-            let fy = dy + 23 + (DRAWER_ROW_COUNT as i32) * 14 + 12;
-            assert_eq!(hit_test_ui(dx + 25, fy, w, scale, 1, 0, false, true), DrawerHit::Random);
-            assert_eq!(hit_test_ui(dx + dw - 25, fy, w, scale, 1, 0, false, true), DrawerHit::Done);
         }
     }
 }

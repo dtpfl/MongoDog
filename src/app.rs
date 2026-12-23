@@ -76,6 +76,7 @@ struct App {
     bits: *mut u32,
     dib_w: i32,
     dib_h: i32,
+    dpi: u32,
 
     kb_hook: HHOOK,
     mouse_hook: HHOOK,
@@ -108,6 +109,7 @@ impl App {
             bits: ptr::null_mut(),
             dib_w: 0,
             dib_h: 0,
+            dpi: 96,
             kb_hook: ptr::null_mut(),
             mouse_hook: ptr::null_mut(),
             state: State {
@@ -229,11 +231,16 @@ impl App {
         self.toast_visible = self.net.active_toast(now).is_some();
         let (w, h) = window_pixel_size(
             self.state.cat.scale,
+            self.dpi,
             self.net.total_cats(),
             self.state.mp_layout,
             show_top,
             self.drawer_open,
         );
+        // Keep window cleanly visible inside the nearest monitor's work area (unless actively dragging)
+        if !self.dragging {
+            let _ = clamp_to_nearest_monitor(&mut self.state.window_x, &mut self.state.window_y, w, h);
+        }
         if !self.ensure_dib(w, h) {
             return;
         }
@@ -250,6 +257,7 @@ impl App {
             &self.state,
             &self.anim,
             &self.net,
+            self.dpi,
             now,
             self.drawer_open,
             self.hover_hit,
@@ -789,8 +797,8 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: usize, lparam: isiz
         let ms = &*(lparam as *const MSLLHOOKSTRUCT);
         let msg = wparam as u32;
         if msg == WM_MOUSEMOVE {
-            let cx = APP.state.window_x + 110;
-            let cy = APP.state.window_y + 80;
+            let cx = APP.state.window_x + APP.dib_w / 2;
+            let cy = APP.state.window_y + (APP.dib_h / 2).min(120);
             if APP.anim.update_cursor(ms.pt.x, ms.pt.y, cx, cy) {
                 APP.notify_input();
             }
@@ -913,6 +921,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -
                 y,
                 APP.dib_w,
                 APP.state.cat.scale,
+                APP.dpi,
                 APP.net.total_cats(),
                 APP.state.mp_layout,
                 show_top,
@@ -945,6 +954,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -
                 y,
                 APP.dib_w,
                 APP.state.cat.scale,
+                APP.dpi,
                 APP.net.total_cats(),
                 APP.state.mp_layout,
                 show_top,
@@ -988,6 +998,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -
                     y,
                     APP.dib_w,
                     APP.state.cat.scale,
+                    APP.dpi,
                     APP.net.total_cats(),
                     APP.state.mp_layout,
                     show_top,
@@ -1011,10 +1022,37 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -
                 if msg == WM_LBUTTONUP {
                     ReleaseCapture();
                 }
+                APP.dpi = get_window_dpi(hwnd);
+                APP.present(); // Clamps cleanly onto nearest physical monitor work area!
                 APP.state.save();
                 APP.anim.state_dirty = false;
                 APP.last_save_tick = GetTickCount64();
             }
+            0
+        }
+        WM_DISPLAYCHANGE => {
+            APP.dpi = get_window_dpi(hwnd);
+            APP.present();
+            APP.state.save();
+            0
+        }
+        WM_SETTINGCHANGE => {
+            if wp == SPI_SETWORKAREA {
+                APP.present();
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wp & 0xFFFF) as u32;
+            if new_dpi >= 72 && new_dpi <= 480 {
+                APP.dpi = new_dpi;
+            }
+            if !APP.dragging && lp != 0 {
+                let suggested = &*(lp as *const RECT);
+                APP.state.window_x = suggested.left;
+                APP.state.window_y = suggested.top;
+            }
+            APP.present();
             0
         }
         WM_RBUTTONUP => {
@@ -1076,6 +1114,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -
 
 pub fn run() {
     unsafe {
+        enable_per_monitor_dpi_v2();
         let _ = ImmDisableIME(u32::MAX);
         let inst = GetModuleHandleW(ptr::null());
         let wc = WNDCLASSEXW {
@@ -1103,7 +1142,7 @@ pub fn run() {
         APP.anim.last_input_tick = now;
         APP.anim.last_blink_tick = now;
 
-        let (init_w, init_h) = window_pixel_size(APP.state.cat.scale, 1, 0, false, false);
+        let (init_w, init_h) = window_pixel_size(APP.state.cat.scale, 96, 1, 0, false, false);
         let mut ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW;
         if APP.state.cat.always_on_top() {
             ex_style |= WS_EX_TOPMOST;
@@ -1127,6 +1166,7 @@ pub fn run() {
             return;
         }
         APP.hwnd = hwnd;
+        APP.dpi = get_window_dpi(hwnd);
 
         APP.kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_hook_proc, inst, 0);
         APP.mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_hook_proc, inst, 0);
