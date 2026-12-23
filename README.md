@@ -12,10 +12,10 @@ Most desktop pets ship a full game engine or web browser (50–250 MB binary, 10
 
 | Metric | MongoDog |
 |---|---|
-| **Binary size** | **~88 KB** standalone `.exe` (no DLLs, no assets, no CRT) |
-| **Idle RAM** | **~300 KB** working set (`~1.2 MB` private commit) |
+| **Binary size** | **~94 KB** standalone `.exe` (no DLLs, no assets, no CRT) |
+| **Idle RAM** | **~250 KB** working set (`~1.5 MB` private commit) |
 | **Idle CPU** | **0.0%** (animation timer stops completely when paws settle) |
-| **External dependencies** | **0** crates (only system `kernel32`, `user32`, `gdi32`, `imm32`, `ws2_32`) |
+| **External dependencies** | **0** crates (only system `kernel32`, `user32`, `gdi32`, `imm32`, `shell32`, `ws2_32`) |
 | **Third-party servers** | **0** (no Google, no Cloudflare, no STUN/relays, no telemetry) |
 
 ---
@@ -52,7 +52,9 @@ Double-click your cat (or press `C` while focused, or right-click → **Customiz
 |---|---|
 | **Left-drag** | Move cat anywhere on screen (position is auto-saved) |
 | **Double-click** / `C` | Toggle the **Live Cat Customizer** drawer |
-| **Right-click** | Open context menu (Customize, Random, Multiplayer, Presets, Desk, Size, Counter, Always on Top, Lock Position, Stats, Quit) |
+| **Right-click** *(cat or tray)* | Open context menu (Customize, Random, Multiplayer, Presets, Desk, Size, Counter, Center on This Monitor, Hide/Show, Always on Top, Lock Position, Stats, Quit) |
+| **Tray left-click** | Show, bring cat to front, and wave paws |
+| **Tray double-click** | Teleport & center cat onto the current monitor |
 | `R` *(focused)* | Generate a fresh random cat |
 | `Esc` *(focused)* | Close the Customizer drawer |
 | `Alt+F4` *(focused)* | Save state and quit |

@@ -5,7 +5,7 @@ use crate::font::{push_bytes, push_u64};
 use crate::input::InputAnim;
 use crate::math::Canvas;
 use crate::net::{DEFAULT_PORT, NetSession, parse_ipv4};
-use crate::render::{DrawerHit, hit_test_ui, render_frame, window_pixel_size};
+use crate::render::{DrawerHit, hit_test_ui, render_frame, render_tray_icon, window_pixel_size};
 use crate::state::State;
 use crate::win32::*;
 use core::ffi::c_void;
@@ -27,6 +27,10 @@ const CMD_TOPMOST: u32 = 1005;
 const CMD_LOCK: u32 = 1006;
 const CMD_RESET_COUNT: u32 = 1007;
 const CMD_QUIT: u32 = 1008;
+const CMD_CENTER_CAT: u32 = 1009;
+const CMD_TOGGLE_HIDE: u32 = 1010;
+
+const TRAY_ICON_ID: u32 = 1;
 
 const CMD_MP_CREATE: u32 = 1020;
 const CMD_MP_CREATE_CLIP_IP: u32 = 1021;
@@ -68,6 +72,21 @@ const WINDOW_TITLE: [u16; 9] = [
     0,
 ];
 
+const MUTEX_NAME: [u16; 34] = [
+    b'L' as u16, b'o' as u16, b'c' as u16, b'a' as u16, b'l' as u16, b'\\' as u16,
+    b'M' as u16, b'o' as u16, b'n' as u16, b'g' as u16, b'o' as u16, b'D' as u16,
+    b'o' as u16, b'g' as u16, b'S' as u16, b'i' as u16, b'n' as u16, b'g' as u16,
+    b'l' as u16, b'e' as u16, b'I' as u16, b'n' as u16, b's' as u16, b't' as u16,
+    b'a' as u16, b'n' as u16, b'c' as u16, b'e' as u16, b'M' as u16, b'u' as u16,
+    b't' as u16, b'e' as u16, b'x' as u16, 0,
+];
+
+const TASKBAR_CREATED_MSG: [u16; 15] = [
+    b'T' as u16, b'a' as u16, b's' as u16, b'k' as u16, b'b' as u16, b'a' as u16,
+    b'r' as u16, b'C' as u16, b'r' as u16, b'e' as u16, b'a' as u16, b't' as u16,
+    b'e' as u16, b'd' as u16, 0,
+];
+
 struct App {
     hwnd: HWND,
     mem_dc: HDC,
@@ -80,6 +99,12 @@ struct App {
 
     kb_hook: HHOOK,
     mouse_hook: HHOOK,
+    instance_mutex: HANDLE,
+    tray_icon: HICON,
+    tray_icon_key: u32,
+    tray_added: bool,
+    msg_taskbar_created: u32,
+    hidden: bool,
 
     state: State,
     anim: InputAnim,
@@ -112,6 +137,12 @@ impl App {
             dpi: 96,
             kb_hook: ptr::null_mut(),
             mouse_hook: ptr::null_mut(),
+            instance_mutex: ptr::null_mut(),
+            tray_icon: ptr::null_mut(),
+            tray_icon_key: u32::MAX,
+            tray_added: false,
+            msg_taskbar_created: 0,
+            hidden: false,
             state: State {
                 window_x: 120,
                 window_y: 120,
@@ -222,8 +253,136 @@ impl App {
         self.dib_h = 0;
     }
 
+    unsafe fn tray_nid(&self, flags: u32) -> NOTIFYICONDATAW {
+        let mut tip = [0u16; 64];
+        let mut i = 0;
+        while i < WINDOW_TITLE.len() {
+            tip[i] = WINDOW_TITLE[i];
+            i += 1;
+        }
+        NOTIFYICONDATAW {
+            cbSize: mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: flags,
+            uCallbackMessage: WM_APP_TRAY,
+            hIcon: self.tray_icon,
+            szTip: tip,
+        }
+    }
+
+    unsafe fn refresh_tray_icon(&mut self) {
+        let c = self.state.cat;
+        let key = (c.fur_color as u32)
+            | ((c.accent_color as u32) << 8)
+            | ((c.eye_color as u32) << 16)
+            | ((c.pattern as u32) << 24);
+        if key == self.tray_icon_key && !self.tray_icon.is_null() {
+            return;
+        }
+        let new_icon = create_rgba_icon(32, 32, &mut |pixels| {
+            let mut canvas = Canvas {
+                pixels,
+                width: 32,
+                height: 32,
+            };
+            render_tray_icon(&mut canvas, c);
+        });
+        if new_icon.is_null() {
+            return;
+        }
+        let old = self.tray_icon;
+        self.tray_icon = new_icon;
+        self.tray_icon_key = key;
+        if !self.hwnd.is_null() {
+            SendMessageW(self.hwnd, WM_SETICON, ICON_SMALL, new_icon as isize);
+            SendMessageW(self.hwnd, WM_SETICON, ICON_BIG, new_icon as isize);
+        }
+        if self.tray_added {
+            let nid = self.tray_nid(NIF_ICON);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+        if !old.is_null() {
+            DestroyIcon(old);
+        }
+    }
+
+    unsafe fn add_tray_icon(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        self.refresh_tray_icon();
+        let nid = self.tray_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP);
+        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+            self.tray_added = true;
+        }
+    }
+
+    unsafe fn remove_tray_icon(&mut self) {
+        if self.tray_added && !self.hwnd.is_null() {
+            let nid = self.tray_nid(0);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            self.tray_added = false;
+        }
+    }
+
+    unsafe fn reveal_cat(&mut self, center_on_cursor: bool, toast: Option<&[u8]>) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let now = GetTickCount64();
+        if let Some(msg) = toast {
+            self.net.set_status(msg, now, 2000);
+        }
+        let was_hidden = self.hidden;
+        if self.hidden {
+            self.hidden = false;
+        }
+        if center_on_cursor {
+            let show_top = self.net.is_active() || self.net.active_toast(now).is_some();
+            let (w, h) = window_pixel_size(
+                self.state.cat.scale,
+                self.dpi,
+                self.net.total_cats(),
+                self.state.mp_layout,
+                show_top,
+                self.drawer_open,
+            );
+            center_on_cursor_monitor(&mut self.state.window_x, &mut self.state.window_y, w, h);
+            self.anim.state_dirty = true;
+        }
+        self.anim.left_paw_ms = 160;
+        self.anim.right_paw_ms = 160;
+        self.anim.bounce_ms = 180;
+        self.present();
+        if was_hidden {
+            ShowWindow(self.hwnd, SW_SHOW);
+        }
+        // Temporarily lift above normal windows even when Always on Top is disabled
+        SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        if !self.state.cat.always_on_top() {
+            SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+        SetForegroundWindow(self.hwnd);
+        let new_dpi = get_window_dpi(self.hwnd);
+        if new_dpi != self.dpi {
+            self.dpi = new_dpi;
+            self.present();
+        }
+        self.start_anim_timer();
+        if center_on_cursor {
+            self.state.save();
+            self.anim.state_dirty = false;
+            self.last_save_tick = now;
+        }
+    }
+
     unsafe fn present(&mut self) {
         if self.hwnd.is_null() {
+            return;
+        }
+        self.refresh_tray_icon();
+        if self.hidden {
             return;
         }
         let now = GetTickCount64();
@@ -294,7 +453,7 @@ impl App {
     }
 
     unsafe fn start_anim_timer(&mut self) {
-        if !self.anim_timer_on && !self.hwnd.is_null() {
+        if !self.anim_timer_on && !self.hwnd.is_null() && !self.hidden {
             SetTimer(self.hwnd, TIMER_ANIM, 16, None);
             self.anim_timer_on = true;
             self.last_anim_tick = GetTickCount64();
@@ -590,6 +749,19 @@ impl App {
             CMD_WHISKERS as usize,
             b"Show Whiskers",
         );
+        AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+        append_ascii(
+            menu,
+            MF_STRING,
+            CMD_CENTER_CAT as usize,
+            b"Center Cat on This Monitor",
+        );
+        append_ascii(
+            menu,
+            MF_STRING,
+            CMD_TOGGLE_HIDE as usize,
+            if self.hidden { b"Show Cat" } else { b"Hide Cat to Tray" },
+        );
         append_ascii(
             menu,
             MF_STRING | if self.state.cat.always_on_top() { MF_CHECKED } else { 0 },
@@ -637,9 +809,27 @@ impl App {
         match cmd {
             0 => {}
             CMD_CUSTOMIZE => {
+                if self.hidden {
+                    self.hidden = false;
+                    ShowWindow(self.hwnd, SW_SHOW);
+                }
                 self.drawer_open = !self.drawer_open;
                 self.hover_hit = DrawerHit::None;
                 self.present();
+            }
+            CMD_CENTER_CAT => {
+                self.reveal_cat(true, None);
+            }
+            CMD_TOGGLE_HIDE => {
+                if self.hidden {
+                    self.reveal_cat(false, None);
+                } else {
+                    self.hidden = true;
+                    self.drawer_open = false;
+                    self.stop_anim_timer();
+                    ShowWindow(self.hwnd, SW_HIDE);
+                    Self::trim_working_set();
+                }
             }
             CMD_RANDOM => {
                 self.randomize_cat();
@@ -1079,9 +1269,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -
             }
             0
         }
+        WM_APP_TRAY => {
+            let ev = (lp & 0xFFFF) as u32;
+            match ev {
+                WM_LBUTTONUP => APP.reveal_cat(false, None),
+                WM_LBUTTONDBLCLK => APP.reveal_cat(true, None),
+                WM_RBUTTONUP | WM_CONTEXTMENU => APP.show_context_menu(),
+                _ => {}
+            }
+            0
+        }
+        WM_APP_ACTIVATE => {
+            APP.reveal_cat(false, Some(b"HERE I AM!"));
+            0
+        }
         WM_QUERYENDSESSION => 1,
         WM_ENDSESSION => {
             if wp != 0 {
+                APP.remove_tray_icon();
                 APP.net.shutdown_all();
                 APP.state.save();
             }
@@ -1092,6 +1297,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -
             0
         }
         WM_DESTROY => {
+            APP.remove_tray_icon();
             APP.net.shutdown_all();
             APP.state.save();
             APP.stop_anim_timer();
@@ -1104,18 +1310,42 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -
                 UnhookWindowsHookEx(APP.mouse_hook);
                 APP.mouse_hook = ptr::null_mut();
             }
+            if !APP.tray_icon.is_null() {
+                DestroyIcon(APP.tray_icon);
+                APP.tray_icon = ptr::null_mut();
+            }
             APP.free_dib();
             PostQuitMessage(0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+        _ => {
+            if APP.msg_taskbar_created != 0 && msg == APP.msg_taskbar_created {
+                APP.tray_added = false;
+                APP.add_tray_icon();
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
     }
 }
 
 pub fn run() {
     unsafe {
+        // Enforce single instance per Windows user session.
+        let mutex = CreateMutexW(ptr::null_mut(), 0, MUTEX_NAME.as_ptr());
+        if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            let existing = FindWindowW(CLASS_NAME.as_ptr(), ptr::null());
+            if !existing.is_null() {
+                PostMessageW(existing, WM_APP_ACTIVATE, 0, 0);
+            }
+            CloseHandle(mutex);
+            return;
+        }
+        APP.instance_mutex = mutex;
+
         enable_per_monitor_dpi_v2();
         let _ = ImmDisableIME(u32::MAX);
+        APP.msg_taskbar_created = RegisterWindowMessageW(TASKBAR_CREATED_MSG.as_ptr());
         let inst = GetModuleHandleW(ptr::null());
         let wc = WNDCLASSEXW {
             cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
@@ -1133,6 +1363,10 @@ pub fn run() {
         };
 
         if RegisterClassExW(&wc) == 0 {
+            if !APP.instance_mutex.is_null() {
+                CloseHandle(APP.instance_mutex);
+                APP.instance_mutex = ptr::null_mut();
+            }
             return;
         }
 
@@ -1163,6 +1397,10 @@ pub fn run() {
             ptr::null(),
         );
         if hwnd.is_null() {
+            if !APP.instance_mutex.is_null() {
+                CloseHandle(APP.instance_mutex);
+                APP.instance_mutex = ptr::null_mut();
+            }
             return;
         }
         APP.hwnd = hwnd;
@@ -1171,6 +1409,7 @@ pub fn run() {
         APP.kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_hook_proc, inst, 0);
         APP.mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_hook_proc, inst, 0);
 
+        APP.add_tray_icon();
         APP.present();
         ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, TIMER_SLOW, 1200, None);
@@ -1180,6 +1419,11 @@ pub fn run() {
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        if !APP.instance_mutex.is_null() {
+            CloseHandle(APP.instance_mutex);
+            APP.instance_mutex = ptr::null_mut();
         }
     }
 }

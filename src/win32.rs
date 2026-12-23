@@ -13,6 +13,7 @@ pub type HCURSOR = *mut c_void;
 pub type HANDLE = *mut c_void;
 pub type HGLOBAL = *mut c_void;
 pub type HMONITOR = *mut c_void;
+pub type HICON = *mut c_void;
 pub type SOCKET = usize;
 
 pub const INVALID_SOCKET: SOCKET = usize::MAX;
@@ -28,7 +29,9 @@ pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUERYENDSESSION: u32 = 0x0011;
 pub const WM_ENDSESSION: u32 = 0x0016;
 pub const WM_SETTINGCHANGE: u32 = 0x001A;
+pub const WM_CONTEXTMENU: u32 = 0x007B;
 pub const WM_DISPLAYCHANGE: u32 = 0x007E;
+pub const WM_SETICON: u32 = 0x0080;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
 pub const WM_SYSKEYDOWN: u32 = 0x0104;
@@ -50,6 +53,19 @@ pub const WM_CAPTURECHANGED: u32 = 0x0215;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_APP_INPUT: u32 = 0x8001;
 pub const WM_APP_NET: u32 = 0x8002;
+pub const WM_APP_TRAY: u32 = 0x8003;
+pub const WM_APP_ACTIVATE: u32 = 0x8004;
+
+pub const ICON_SMALL: usize = 0;
+pub const ICON_BIG: usize = 1;
+pub const ERROR_ALREADY_EXISTS: u32 = 183;
+
+pub const NIM_ADD: u32 = 0x0000_0000;
+pub const NIM_MODIFY: u32 = 0x0000_0001;
+pub const NIM_DELETE: u32 = 0x0000_0002;
+pub const NIF_MESSAGE: u32 = 0x0000_0001;
+pub const NIF_ICON: u32 = 0x0000_0002;
+pub const NIF_TIP: u32 = 0x0000_0004;
 
 pub const SPI_SETWORKAREA: usize = 0x002F;
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
@@ -65,6 +81,7 @@ pub const WS_EX_LAYERED: u32 = 0x0008_0000;
 pub const HWND_TOPMOST: HWND = -1isize as HWND;
 pub const HWND_NOTOPMOST: HWND = -2isize as HWND;
 
+pub const SW_HIDE: i32 = 0;
 pub const SW_SHOW: i32 = 5;
 pub const SWP_NOSIZE: u32 = 0x0001;
 pub const SWP_NOMOVE: u32 = 0x0002;
@@ -228,6 +245,27 @@ pub struct BLENDFUNCTION {
 }
 
 #[repr(C)]
+pub struct ICONINFO {
+    pub fIcon: i32,
+    pub xHotspot: u32,
+    pub yHotspot: u32,
+    pub hbmMask: HBITMAP,
+    pub hbmColor: HBITMAP,
+}
+
+/// Windows NOTIFYICONDATAW (V1 layout, 168 bytes on x64; universally supported on Win95–Win11).
+#[repr(C)]
+pub struct NOTIFYICONDATAW {
+    pub cbSize: u32,
+    pub hWnd: HWND,
+    pub uID: u32,
+    pub uFlags: u32,
+    pub uCallbackMessage: u32,
+    pub hIcon: HICON,
+    pub szTip: [u16; 64],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct SOCKADDR_IN {
     pub sin_family: u16,
@@ -296,6 +334,12 @@ unsafe extern "system" {
     pub fn GetProcAddress(hModule: HINSTANCE, lpProcName: *const u8) -> *const c_void;
     pub fn GetModuleHandleA(lpModuleName: *const u8) -> HINSTANCE;
     pub fn GetCurrentProcessId() -> u32;
+    pub fn CreateMutexW(
+        lpMutexAttributes: *mut c_void,
+        bInitialOwner: i32,
+        lpName: *const u16,
+    ) -> HANDLE;
+    pub fn GetLastError() -> u32;
 }
 
 #[link(name = "user32")]
@@ -321,7 +365,12 @@ unsafe extern "system" {
     pub fn TranslateMessage(lpMsg: *const MSG) -> i32;
     pub fn DispatchMessageW(lpMsg: *const MSG) -> isize;
     pub fn PostMessageW(hWnd: HWND, msg: u32, wParam: usize, lParam: isize) -> i32;
+    pub fn SendMessageW(hWnd: HWND, msg: u32, wParam: usize, lParam: isize) -> isize;
     pub fn PostQuitMessage(nExitCode: i32);
+    pub fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;
+    pub fn RegisterWindowMessageW(lpString: *const u16) -> u32;
+    pub fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HICON;
+    pub fn DestroyIcon(hIcon: HICON) -> i32;
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
     pub fn SetWindowPos(
         hWnd: HWND,
@@ -385,6 +434,7 @@ unsafe extern "system" {
     pub fn GetClipboardData(uFormat: u32) -> HANDLE;
     pub fn CloseClipboard() -> i32;
     pub fn MonitorFromRect(lprc: *const RECT, dwFlags: u32) -> HMONITOR;
+    pub fn MonitorFromPoint(pt: POINT, dwFlags: u32) -> HMONITOR;
     pub fn GetMonitorInfoW(hMonitor: HMONITOR, lpmi: *mut MONITORINFO) -> i32;
 }
 
@@ -400,8 +450,20 @@ unsafe extern "system" {
         hSection: HANDLE,
         offset: u32,
     ) -> HBITMAP;
+    pub fn CreateBitmap(
+        nWidth: i32,
+        nHeight: i32,
+        nPlanes: u32,
+        nBitCount: u32,
+        lpBits: *const c_void,
+    ) -> HBITMAP;
     pub fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
     pub fn DeleteObject(ho: HGDIOBJ) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    pub fn Shell_NotifyIconW(dwMessage: u32, lpData: *const NOTIFYICONDATAW) -> i32;
 }
 
 #[link(name = "imm32")]
@@ -574,6 +636,113 @@ pub unsafe fn clamp_to_nearest_monitor(x: &mut i32, y: &mut i32, w: i32, h: i32)
     *x = nx;
     *y = ny;
     changed
+}
+
+/// Center a `w x h` window inside the work area of the monitor currently containing the cursor.
+pub unsafe fn center_on_cursor_monitor(x: &mut i32, y: &mut i32, w: i32, h: i32) {
+    let mut pt = POINT::default();
+    let mon = if GetCursorPos(&mut pt) != 0 {
+        MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+    } else {
+        let rc = RECT { left: 0, top: 0, right: 1, bottom: 1 };
+        MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST)
+    };
+    if mon.is_null() {
+        return;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT::default(),
+        rcWork: RECT::default(),
+        dwFlags: 0,
+    };
+    if GetMonitorInfoW(mon, &mut mi) == 0 {
+        return;
+    }
+    let wr = mi.rcWork;
+    let max_x = (wr.right - w).max(wr.left);
+    let max_y = (wr.bottom - h).max(wr.top);
+    *x = (wr.left + ((wr.right - wr.left) - w) / 2).clamp(wr.left, max_x);
+    *y = (wr.top + ((wr.bottom - wr.top) - h) / 2).clamp(wr.top, max_y);
+}
+
+/// Build an alpha-blended Win32 `HICON` directly in a GDI DIB section (0 stack buffer, 0 embedded resources).
+/// `draw` writes premultiplied BGRA pixels into the slice; this helper un-premultiplies them in-place.
+pub unsafe fn create_rgba_icon(w: i32, h: i32, draw: &mut dyn FnMut(&mut [u32])) -> HICON {
+    if w <= 0 || h <= 0 {
+        return core::ptr::null_mut();
+    }
+    let count = (w as usize) * (h as usize);
+    let screen_dc = GetDC(core::ptr::null_mut());
+    if screen_dc.is_null() {
+        return core::ptr::null_mut();
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [0],
+    };
+    let mut bits_ptr: *mut c_void = core::ptr::null_mut();
+    let color_bmp = CreateDIBSection(
+        screen_dc,
+        &bmi,
+        DIB_RGB_COLORS,
+        &mut bits_ptr,
+        core::ptr::null_mut(),
+        0,
+    );
+    ReleaseDC(core::ptr::null_mut(), screen_dc);
+    if color_bmp.is_null() || bits_ptr.is_null() {
+        if !color_bmp.is_null() {
+            DeleteObject(color_bmp);
+        }
+        return core::ptr::null_mut();
+    }
+
+    let pixels = core::slice::from_raw_parts_mut(bits_ptr as *mut u32, count);
+    draw(pixels);
+
+    // Un-premultiply in-place to straight BGRA so anti-aliased edges stay crisp on light & dark taskbars.
+    let mut i = 0;
+    while i < count {
+        let p = pixels[i];
+        let a = (p >> 24) & 0xFF;
+        if a > 0 && a < 255 {
+            let r = ((((p >> 16) & 0xFF) * 255 + (a >> 1)) / a).min(255);
+            let g = ((((p >> 8) & 0xFF) * 255 + (a >> 1)) / a).min(255);
+            let b = (((p & 0xFF) * 255 + (a >> 1)) / a).min(255);
+            pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        i += 1;
+    }
+
+    let mask_bmp = CreateBitmap(w, h, 1, 1, core::ptr::null());
+    if mask_bmp.is_null() {
+        DeleteObject(color_bmp);
+        return core::ptr::null_mut();
+    }
+    let ii = ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bmp,
+        hbmColor: color_bmp,
+    };
+    let icon = CreateIconIndirect(&ii);
+    DeleteObject(mask_bmp);
+    DeleteObject(color_bmp);
+    icon
 }
 
 /// Fill `buf` using Windows OS CSPRNG (`advapi32!SystemFunction036` / `RtlGenRandom`).

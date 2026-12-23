@@ -313,4 +313,47 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn tray_icon_struct_layout_and_procedural_hicon_work() {
+        use crate::render::render_tray_icon;
+        use crate::win32::{DestroyIcon, NOTIFYICONDATAW, create_rgba_icon};
+        // Must match Windows NOTIFYICONDATAW_V1_SIZE on x64
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(core::mem::size_of::<NOTIFYICONDATAW>(), 168);
+
+        for preset_idx in [0usize, 1usize, 3usize] {
+            let mut opaque = 0usize;
+            unsafe {
+                let hicon = create_rgba_icon(32, 32, &mut |pixels| {
+                    let mut canvas = Canvas {
+                        pixels,
+                        width: 32,
+                        height: 32,
+                    };
+                    render_tray_icon(&mut canvas, PRESETS[preset_idx].config);
+                    opaque = pixels.iter().filter(|&&p| (p >> 24) > 128).count();
+                });
+                assert!(opaque > 250, "tray icon should draw a visible cat silhouette");
+                assert!(!hicon.is_null());
+                assert_ne!(DestroyIcon(hicon), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn single_instance_named_mutex_detects_duplicate() {
+        use crate::win32::{CloseHandle, CreateMutexW, ERROR_ALREADY_EXISTS, GetLastError};
+        let name: Vec<u16> = "Local\\MongoDogUnitTestMutex_01\0".encode_utf16().collect();
+        unsafe {
+            let m1 = CreateMutexW(core::ptr::null_mut(), 0, name.as_ptr());
+            assert!(!m1.is_null());
+            assert_ne!(GetLastError(), ERROR_ALREADY_EXISTS);
+            let m2 = CreateMutexW(core::ptr::null_mut(), 0, name.as_ptr());
+            assert!(!m2.is_null());
+            assert_eq!(GetLastError(), ERROR_ALREADY_EXISTS);
+            CloseHandle(m2);
+            CloseHandle(m1);
+        }
+    }
 }

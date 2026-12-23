@@ -1483,3 +1483,65 @@ fn draw_customizer_drawer(canvas: &mut Canvas, state: &State, squad_h: i32, ui_s
         draw_text(canvas, dx + bx * ui_s + (bw * ui_s - tw) / 2, dy + fy * ui_s + (fh * ui_s - 7 * ui_s) / 2, label, ui_s, Rgb::new(250, 252, 255), 1.0);
     }
 }
+
+/// Render a high-contrast, zoomed-in 32x32 procedural cat-head icon for the Windows system tray.
+pub fn render_tray_icon(canvas: &mut Canvas, cat: CatConfig) {
+    canvas.clear();
+    let ctx = DrawCtx {
+        scale: (canvas.width.min(canvas.height) as f32) / 32.0,
+        x_off_px: 0.0,
+        y_off_px: 0.0,
+        flip_w: 0.0,
+    };
+    let fur = cat.fur_rgb();
+    let accent = cat.accent_rgb();
+    let outline = if fur.luma() < 58 {
+        Rgb::new(226, 232, 246)
+    } else {
+        Rgb::new(34, 26, 28)
+    };
+    let ear_inner = cat.inner_ear_rgb();
+
+    // Cat head + pointy ears silhouette with crisp outline (pops on both dark and light taskbars)
+    ctx.stroke(canvas, 1.0, 1.0, 31.0, 31.0, fur, outline, 1.8, |x, y| {
+        let head = sd_ellipse(x, y, 16.0, 19.2, 11.4, 9.4);
+        let ear_l = sd_triangle(x, y, 5.4, 15.0, 7.2, 4.0, 14.0, 11.2) - 1.0;
+        let ear_r = sd_triangle(x, y, 26.6, 15.0, 24.8, 4.0, 18.0, 11.2) - 1.0;
+        smin(head, minf(ear_l, ear_r), 2.2)
+    });
+
+    // Subtle forehead stripe when patterned
+    if cat.pattern != 0 {
+        ctx.seg(canvas, 16.0, 10.6, 16.0, 14.0, 1.0, accent, 0.78);
+        ctx.seg(canvas, 12.6, 11.2, 13.4, 13.8, 0.85, accent, 0.78);
+        ctx.seg(canvas, 19.4, 11.2, 18.6, 13.8, 0.85, accent, 0.78);
+    }
+
+    // Inner pink ears
+    ctx.fill(canvas, 6.0, 5.0, 26.0, 14.0, ear_inner, 0.92, |x, y| {
+        let l = sd_triangle(x, y, 7.4, 12.6, 8.2, 6.8, 12.2, 10.8);
+        let r = sd_triangle(x, y, 24.6, 12.6, 23.8, 6.8, 19.8, 10.8);
+        minf(l, r)
+    });
+
+    // Rosy cheeks
+    let blush = Rgb::new(244, 132, 158);
+    ctx.ellipse(canvas, 7.8, 22.0, 2.2, 1.3, 1.0, 0.0, blush, blush, 0.0, 0.48);
+    ctx.ellipse(canvas, 24.2, 22.0, 2.2, 1.3, 1.0, 0.0, blush, blush, 0.0, 0.48);
+
+    // Eyes + white sparkles
+    let eye_col = if fur.luma() < 58 {
+        cat.eye_rgb().lighten(0.25)
+    } else {
+        Rgb::new(28, 24, 30)
+    };
+    let white = Rgb::new(255, 255, 255);
+    ctx.circle(canvas, 11.4, 18.8, 2.3, eye_col, eye_col, 0.0, 1.0);
+    ctx.circle(canvas, 20.6, 18.8, 2.3, eye_col, eye_col, 0.0, 1.0);
+    ctx.circle(canvas, 10.6, 17.9, 0.85, white, white, 0.0, 0.95);
+    ctx.circle(canvas, 19.8, 17.9, 0.85, white, white, 0.0, 0.95);
+
+    // Cute nose
+    let nose = Rgb::new(242, 126, 154);
+    ctx.ellipse(canvas, 16.0, 22.0, 1.9, 1.25, 1.0, 0.0, nose, nose, 0.0, 1.0);
+}
