@@ -1,16 +1,18 @@
 [package]
 name = "mongodog"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
+[lib]
+name = "mongodog"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mongodog"
+path = "src/main.rs"
+test = false
+
 [dependencies]
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_UI_Input",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_Graphics_Gdi",
-    "Win32_System_LibraryLoader",
-] }
 
 [profile.release]
 opt-level = "z"

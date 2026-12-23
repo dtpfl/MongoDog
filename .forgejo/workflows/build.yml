@@ -1,0 +1,41 @@
+name: Build Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 cross-compiler & host C toolchain
+        run: |
+          SUDO=""
+          if command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
+          export DEBIAN_FRONTEND=noninteractive
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends gcc libc6-dev gcc-mingw-w64-x86-64 curl ca-certificates
+
+      - name: Ensure Rust & Windows GNU target
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Build release binary & check size
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --no-run --target x86_64-pc-windows-gnu
+          cargo build --release --target x86_64-pc-windows-gnu --bin mongodog
+          ls -lh target/x86_64-pc-windows-gnu/release/mongodog.exe
