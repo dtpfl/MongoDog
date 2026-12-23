@@ -41,6 +41,7 @@ const CMD_MP_LAYOUT_GRID: u32 = 1025;
 const CMD_MP_LEAVE: u32 = 1026;
 
 const CMD_PRESET_BASE: u32 = 1100;
+const CMD_BREED_BASE: u32 = 1150;
 const CMD_PROP_BASE: u32 = 1200;
 const CMD_SCALE_BASE: u32 = 1300;
 const CMD_COUNTER_BASE: u32 = 1400;
@@ -276,7 +277,9 @@ impl App {
         let key = (c.fur_color as u32)
             | ((c.accent_color as u32) << 8)
             | ((c.eye_color as u32) << 16)
-            | ((c.pattern as u32) << 24);
+            | ((c.pattern as u32) << 24)
+            ^ ((c.breed() as u32) << 28)
+            ^ ((c.mouth_style as u32) << 20);
         if key == self.tray_icon_key && !self.tray_icon.is_null() {
             return;
         }
@@ -560,18 +563,23 @@ impl App {
                         let next = (cur + delta as i32 + PRESET_COUNT as i32) as usize % PRESET_COUNT;
                         self.state.cat.apply_preset(next);
                     }
-                    1 => step(&mut self.state.cat.pattern, PATTERN_COUNT, delta),
-                    2 => step(&mut self.state.cat.fur_color, FUR_COUNT, delta),
-                    3 => step(&mut self.state.cat.accent_color, FUR_COUNT, delta),
-                    4 => step(&mut self.state.cat.eye_style, EYE_STYLE_COUNT, delta),
-                    5 => step(&mut self.state.cat.eye_color, EYE_COLOR_COUNT, delta),
-                    6 => step(&mut self.state.cat.mouth_style, MOUTH_COUNT, delta),
-                    7 => step(&mut self.state.cat.hat, HAT_COUNT, delta),
-                    8 => step(&mut self.state.cat.glasses, GLASSES_COUNT, delta),
-                    9 => step(&mut self.state.cat.collar, COLLAR_COUNT, delta),
-                    10 => step(&mut self.state.cat.prop, PROP_COUNT, delta),
-                    11 => step(&mut self.state.cat.counter_mode, COUNTER_MODE_COUNT, delta),
-                    12 => step(&mut self.state.cat.scale, SCALE_COUNT, delta),
+                    1 => {
+                        let mut b = self.state.cat.breed();
+                        step(&mut b, BREED_COUNT, delta);
+                        self.state.cat.set_breed(b);
+                    }
+                    2 => step(&mut self.state.cat.pattern, PATTERN_COUNT, delta),
+                    3 => step(&mut self.state.cat.fur_color, FUR_COUNT, delta),
+                    4 => step(&mut self.state.cat.accent_color, FUR_COUNT, delta),
+                    5 => step(&mut self.state.cat.eye_style, EYE_STYLE_COUNT, delta),
+                    6 => step(&mut self.state.cat.eye_color, EYE_COLOR_COUNT, delta),
+                    7 => step(&mut self.state.cat.mouth_style, MOUTH_COUNT, delta),
+                    8 => step(&mut self.state.cat.hat, HAT_COUNT, delta),
+                    9 => step(&mut self.state.cat.glasses, GLASSES_COUNT, delta),
+                    10 => step(&mut self.state.cat.collar, COLLAR_COUNT, delta),
+                    11 => step(&mut self.state.cat.prop, PROP_COUNT, delta),
+                    12 => step(&mut self.state.cat.counter_mode, COUNTER_MODE_COUNT, delta),
+                    13 => step(&mut self.state.cat.scale, SCALE_COUNT, delta),
                     _ => changed = false,
                 }
             }
@@ -629,9 +637,9 @@ impl App {
             menu,
             MF_STRING | if self.drawer_open { MF_CHECKED } else { 0 },
             CMD_CUSTOMIZE as usize,
-            b"Customize Cat...",
+            b"Customize Pet...",
         );
-        append_ascii(menu, MF_STRING, CMD_RANDOM as usize, b"Generate Random Cat  (R)");
+        append_ascii(menu, MF_STRING, CMD_RANDOM as usize, b"Generate Random Pet  (R)");
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
         // Multiplayer submenu (100% zero-third-party UDP Lobby!)
@@ -672,6 +680,22 @@ impl App {
             b"Leave Lobby",
         );
         append_ascii(menu, MF_POPUP, sub_mp as usize, b"Multiplayer (4P P2P)");
+
+        // Breed submenu (5 MongoDog breeds + Cat)
+        let sub_breeds = CreatePopupMenu();
+        let cur_breed = self.state.cat.breed();
+        let mut br = 0u8;
+        while br < BREED_COUNT {
+            let chk = if cur_breed == br { MF_CHECKED } else { 0 };
+            append_ascii(
+                sub_breeds,
+                MF_STRING | chk,
+                (CMD_BREED_BASE + br as u32) as usize,
+                BREED_NAMES[br as usize],
+            );
+            br += 1;
+        }
+        append_ascii(menu, MF_POPUP, sub_breeds as usize, b"Breed (Dogs & Cat)");
 
         // Presets submenu
         let sub_presets = CreatePopupMenu();
@@ -747,20 +771,20 @@ impl App {
             menu,
             MF_STRING | if self.state.cat.whiskers() { MF_CHECKED } else { 0 },
             CMD_WHISKERS as usize,
-            b"Show Whiskers",
+            b"Show Brows / Whiskers",
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         append_ascii(
             menu,
             MF_STRING,
             CMD_CENTER_CAT as usize,
-            b"Center Cat on This Monitor",
+            b"Center Pet on This Monitor",
         );
         append_ascii(
             menu,
             MF_STRING,
             CMD_TOGGLE_HIDE as usize,
-            if self.hidden { b"Show Cat" } else { b"Hide Cat to Tray" },
+            if self.hidden { b"Show Pet" } else { b"Hide Pet to Tray" },
         );
         append_ascii(
             menu,
@@ -935,6 +959,14 @@ impl App {
             }
             c if c >= CMD_PRESET_BASE && c < CMD_PRESET_BASE + PRESET_COUNT as u32 => {
                 self.state.cat.apply_preset((c - CMD_PRESET_BASE) as usize);
+                self.anim.state_dirty = true;
+                self.anim.bounce_ms = 110;
+                self.broadcast_cat_now();
+                self.start_anim_timer();
+                self.present();
+            }
+            c if c >= CMD_BREED_BASE && c < CMD_BREED_BASE + BREED_COUNT as u32 => {
+                self.state.cat.set_breed((c - CMD_BREED_BASE) as u8);
                 self.anim.state_dirty = true;
                 self.anim.bounce_ms = 110;
                 self.broadcast_cat_now();

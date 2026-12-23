@@ -14,12 +14,27 @@ pub const COLLAR_COUNT: u8 = 5;
 pub const PROP_COUNT: u8 = 5;
 pub const COUNTER_MODE_COUNT: u8 = 3;
 pub const SCALE_COUNT: u8 = 3;
-pub const PRESET_COUNT: usize = 10;
+pub const PRESET_COUNT: usize = 12;
+
+pub const BREED_CAT: u8 = 0;
+pub const BREED_PUPPY: u8 = 1;
+pub const BREED_SHIBA: u8 = 2;
+pub const BREED_CORGI: u8 = 3;
+pub const BREED_HOUND: u8 = 4;
+pub const BREED_PUG: u8 = 5;
+pub const BREED_COUNT: u8 = 6;
+pub const BREED_SHIFT: u8 = 4;
+pub const BREED_MASK: u8 = 0xF0;
 
 pub const FLAG_FLIPPED: u8 = 1 << 0;
 pub const FLAG_TOPMOST: u8 = 1 << 1;
 pub const FLAG_LOCKED: u8 = 1 << 2;
 pub const FLAG_WHISKERS: u8 = 1 << 3;
+
+#[inline]
+pub const fn breed_flag(breed: u8) -> u8 {
+    (breed & 0x0F) << BREED_SHIFT
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
@@ -62,6 +77,23 @@ impl CatConfig {
         self.prop %= PROP_COUNT;
         self.counter_mode %= COUNTER_MODE_COUNT;
         self.scale %= SCALE_COUNT;
+        let b = ((self.flags >> BREED_SHIFT) & 0x0F) % BREED_COUNT;
+        self.flags = (self.flags & 0x0F) | (b << BREED_SHIFT);
+    }
+
+    #[inline]
+    pub fn breed(self) -> u8 {
+        ((self.flags >> BREED_SHIFT) & 0x0F) % BREED_COUNT
+    }
+
+    #[inline]
+    pub fn set_breed(&mut self, breed: u8) {
+        self.flags = (self.flags & !BREED_MASK) | (((breed % BREED_COUNT) & 0x0F) << BREED_SHIFT);
+    }
+
+    #[inline]
+    pub fn is_dog(self) -> bool {
+        self.breed() != BREED_CAT
     }
 
     #[inline]
@@ -141,14 +173,15 @@ impl CatConfig {
         *self = p;
         self.counter_mode = keep_counter;
         self.scale = keep_scale;
-        self.flags = (p.flags & FLAG_WHISKERS) | keep_flags;
+        self.flags = (p.flags & (FLAG_WHISKERS | BREED_MASK)) | keep_flags;
     }
 
     pub fn matching_preset(&self) -> Option<usize> {
         let mut i = 0;
         while i < PRESET_COUNT {
             let p = PRESETS[i].config;
-            if p.pattern == self.pattern
+            if p.breed() == self.breed()
+                && p.pattern == self.pattern
                 && p.fur_color == self.fur_color
                 && p.accent_color == self.accent_color
                 && p.eye_style == self.eye_style
@@ -260,10 +293,173 @@ pub const PROP_NAMES: [&[u8]; 5] = [
 
 pub const COUNTER_NAMES: [&[u8]; 3] = [b"TOTAL", b"SPLIT K/M", b"HIDDEN"];
 pub const SCALE_NAMES: [&[u8]; 3] = [b"SMALL", b"NORMAL", b"BIG"];
+pub const BREED_NAMES: [&[u8]; 6] = [b"CAT", b"PUPPY", b"SHIBA", b"CORGI", b"HOUND", b"PUG"];
 
 pub const PRESETS: [Preset; PRESET_COUNT] = [
+    // 8 MongoDog presets first!
     Preset {
-        name: b"CLASSIC SNOW",
+        name: b"MONGO GOLDEN",
+        config: CatConfig {
+            pattern: 0,
+            fur_color: 3, // Honey Gold
+            accent_color: 1,
+            eye_style: 1,
+            eye_color: 0,
+            mouth_style: 0,
+            blush: 0,
+            hat: 0,
+            glasses: 0,
+            collar: 1,
+            prop: 0,
+            counter_mode: 0,
+            scale: 1,
+            flags: FLAG_TOPMOST | FLAG_WHISKERS | breed_flag(BREED_PUPPY),
+            seed: 42,
+        },
+    },
+    Preset {
+        name: b"DOGE SHIBA",
+        config: CatConfig {
+            pattern: 1,
+            fur_color: 2, // Ginger
+            accent_color: 1, // Warm Cream
+            eye_style: 0,
+            eye_color: 0,
+            mouth_style: 1,
+            blush: 1,
+            hat: 4, // Sprout
+            glasses: 0,
+            collar: 4, // Bandana
+            prop: 1,
+            counter_mode: 0,
+            scale: 1,
+            flags: FLAG_TOPMOST | FLAG_WHISKERS | breed_flag(BREED_SHIBA),
+            seed: 108,
+        },
+    },
+    Preset {
+        name: b"DERPY PUG",
+        config: CatConfig {
+            pattern: 0,
+            fur_color: 1, // Warm Cream
+            accent_color: 14, // Espresso
+            eye_style: 5, // Wide derpy eyes
+            eye_color: 0,
+            mouth_style: 2, // Blep tongue
+            blush: 0,
+            hat: 0,
+            glasses: 0,
+            collar: 2, // Bowtie
+            prop: 0,
+            counter_mode: 0,
+            scale: 1,
+            flags: FLAG_TOPMOST | FLAG_WHISKERS | breed_flag(BREED_PUG),
+            seed: 212,
+        },
+    },
+    Preset {
+        name: b"ROYAL CORGI",
+        config: CatConfig {
+            pattern: 5, // Bicolor
+            fur_color: 2, // Ginger
+            accent_color: 0, // Snow White
+            eye_style: 1,
+            eye_color: 3, // Amber
+            mouth_style: 0,
+            blush: 0,
+            hat: 2, // Crown
+            glasses: 0,
+            collar: 1, // Bell
+            prop: 2, // Piano
+            counter_mode: 0,
+            scale: 1,
+            flags: FLAG_TOPMOST | FLAG_WHISKERS | breed_flag(BREED_CORGI),
+            seed: 315,
+        },
+    },
+    Preset {
+        name: b"CHILL BEAGLE",
+        config: CatConfig {
+            pattern: 3, // Tricolor Calico
+            fur_color: 0,
+            accent_color: 2,
+            eye_style: 3, // Sleepy chill
+            eye_color: 0,
+            mouth_style: 1,
+            blush: 3,
+            hat: 1, // Beanie
+            glasses: 2, // Shades
+            collar: 4, // Bandana
+            prop: 3, // DJ Decks
+            counter_mode: 0,
+            scale: 1,
+            flags: FLAG_TOPMOST | FLAG_WHISKERS | breed_flag(BREED_HOUND),
+            seed: 419,
+        },
+    },
+    Preset {
+        name: b"DALMATIAN DJ",
+        config: CatConfig {
+            pattern: 6, // Spotted
+            fur_color: 0, // Snow White
+            accent_color: 8, // Void Black
+            eye_style: 1,
+            eye_color: 2, // Sky
+            mouth_style: 2,
+            blush: 0,
+            hat: 3, // Headset
+            glasses: 0,
+            collar: 4,
+            prop: 3, // DJ Decks
+            counter_mode: 0,
+            scale: 1,
+            flags: FLAG_TOPMOST | FLAG_WHISKERS | breed_flag(BREED_PUPPY),
+            seed: 525,
+        },
+    },
+    Preset {
+        name: b"CYBER HUSKY",
+        config: CatConfig {
+            pattern: 1, // Tuxedo mask
+            fur_color: 7, // Charcoal
+            accent_color: 0, // Snow White
+            eye_style: 4, // Starry
+            eye_color: 9, // Cyan
+            mouth_style: 1,
+            blush: 2,
+            hat: 3, // Headset
+            glasses: 0,
+            collar: 0,
+            prop: 1, // Keyb & Mouse
+            counter_mode: 0,
+            scale: 1,
+            flags: FLAG_TOPMOST | FLAG_WHISKERS | breed_flag(BREED_SHIBA),
+            seed: 630,
+        },
+    },
+    Preset {
+        name: b"CHOCO PUP",
+        config: CatConfig {
+            pattern: 1,
+            fur_color: 4, // Chocolate
+            accent_color: 1, // Warm Cream
+            eye_style: 1,
+            eye_color: 3, // Amber
+            mouth_style: 0,
+            blush: 1,
+            hat: 5, // Top Hat
+            glasses: 1, // Round
+            collar: 3, // Scarf
+            prop: 2, // Piano
+            counter_mode: 0,
+            scale: 1,
+            flags: FLAG_TOPMOST | FLAG_WHISKERS | breed_flag(BREED_HOUND),
+            seed: 735,
+        },
+    },
+    // 4 Classic Cat presets
+    Preset {
+        name: b"SNOW KITTY",
         config: CatConfig {
             pattern: 0,
             fur_color: 0,
@@ -278,7 +474,7 @@ pub const PRESETS: [Preset; PRESET_COUNT] = [
             prop: 0,
             counter_mode: 0,
             scale: 1,
-            flags: FLAG_TOPMOST | FLAG_WHISKERS,
+            flags: FLAG_TOPMOST | FLAG_WHISKERS | breed_flag(BREED_CAT),
             seed: 42,
         },
     },
@@ -298,28 +494,8 @@ pub const PRESETS: [Preset; PRESET_COUNT] = [
             prop: 1,
             counter_mode: 0,
             scale: 1,
-            flags: FLAG_TOPMOST | FLAG_WHISKERS,
+            flags: FLAG_TOPMOST | FLAG_WHISKERS | breed_flag(BREED_CAT),
             seed: 101,
-        },
-    },
-    Preset {
-        name: b"TUXEDO SIR",
-        config: CatConfig {
-            pattern: 1,
-            fur_color: 7,
-            accent_color: 0,
-            eye_style: 1,
-            eye_color: 7,
-            mouth_style: 0,
-            blush: 3,
-            hat: 5,
-            glasses: 4,
-            collar: 2,
-            prop: 2,
-            counter_mode: 0,
-            scale: 1,
-            flags: FLAG_TOPMOST | FLAG_WHISKERS,
-            seed: 202,
         },
     },
     Preset {
@@ -338,48 +514,8 @@ pub const PRESETS: [Preset; PRESET_COUNT] = [
             prop: 0,
             counter_mode: 0,
             scale: 1,
-            flags: FLAG_TOPMOST | FLAG_WHISKERS,
+            flags: FLAG_TOPMOST | FLAG_WHISKERS | breed_flag(BREED_CAT),
             seed: 303,
-        },
-    },
-    Preset {
-        name: b"COZY CALICO",
-        config: CatConfig {
-            pattern: 3,
-            fur_color: 0,
-            accent_color: 2,
-            eye_style: 1,
-            eye_color: 1,
-            mouth_style: 0,
-            blush: 0,
-            hat: 0,
-            glasses: 1,
-            collar: 3,
-            prop: 4,
-            counter_mode: 0,
-            scale: 1,
-            flags: FLAG_TOPMOST | FLAG_WHISKERS,
-            seed: 404,
-        },
-    },
-    Preset {
-        name: b"ROYAL SIAMESE",
-        config: CatConfig {
-            pattern: 4,
-            fur_color: 1,
-            accent_color: 14,
-            eye_style: 1,
-            eye_color: 2,
-            mouth_style: 1,
-            blush: 1,
-            hat: 2,
-            glasses: 0,
-            collar: 1,
-            prop: 2,
-            counter_mode: 0,
-            scale: 1,
-            flags: FLAG_TOPMOST | FLAG_WHISKERS,
-            seed: 505,
         },
     },
     Preset {
@@ -398,68 +534,8 @@ pub const PRESETS: [Preset; PRESET_COUNT] = [
             prop: 0,
             counter_mode: 0,
             scale: 1,
-            flags: FLAG_TOPMOST | FLAG_WHISKERS,
+            flags: FLAG_TOPMOST | FLAG_WHISKERS | breed_flag(BREED_CAT),
             seed: 606,
-        },
-    },
-    Preset {
-        name: b"DJ CHILL",
-        config: CatConfig {
-            pattern: 5,
-            fur_color: 6,
-            accent_color: 0,
-            eye_style: 3,
-            eye_color: 9,
-            mouth_style: 1,
-            blush: 3,
-            hat: 1,
-            glasses: 2,
-            collar: 4,
-            prop: 3,
-            counter_mode: 0,
-            scale: 1,
-            flags: FLAG_TOPMOST | FLAG_WHISKERS,
-            seed: 707,
-        },
-    },
-    Preset {
-        name: b"ANGEL KITTY",
-        config: CatConfig {
-            pattern: 0,
-            fur_color: 1,
-            accent_color: 3,
-            eye_style: 2,
-            eye_color: 7,
-            mouth_style: 0,
-            blush: 0,
-            hat: 7,
-            glasses: 0,
-            collar: 1,
-            prop: 4,
-            counter_mode: 0,
-            scale: 1,
-            flags: FLAG_TOPMOST | FLAG_WHISKERS,
-            seed: 808,
-        },
-    },
-    Preset {
-        name: b"CYBER NEON",
-        config: CatConfig {
-            pattern: 7,
-            fur_color: 15,
-            accent_color: 11,
-            eye_style: 4,
-            eye_color: 9,
-            mouth_style: 1,
-            blush: 2,
-            hat: 3,
-            glasses: 2,
-            collar: 0,
-            prop: 1,
-            counter_mode: 0,
-            scale: 1,
-            flags: FLAG_TOPMOST | FLAG_WHISKERS,
-            seed: 909,
         },
     },
 ];
@@ -605,6 +681,13 @@ pub fn generate_random_cat(seed_in: u32, current: CatConfig) -> CatConfig {
     };
     let prop = (next_rng(&mut rng) % PROP_COUNT as u32) as u8;
     let seed = (next_rng(&mut rng) & 0xFFFF) as u16;
+    // 75% MongoDogs across all 5 dog breeds, 25% Cats!
+    let breed_roll = next_rng(&mut rng) % 20;
+    let breed = if breed_roll < 15 {
+        1 + (breed_roll % (BREED_COUNT as u32 - 1)) as u8
+    } else {
+        BREED_CAT
+    };
 
     let mut cfg = CatConfig {
         pattern,
@@ -620,7 +703,7 @@ pub fn generate_random_cat(seed_in: u32, current: CatConfig) -> CatConfig {
         prop,
         counter_mode: current.counter_mode,
         scale: current.scale,
-        flags: current.flags | FLAG_WHISKERS,
+        flags: ((current.flags & !BREED_MASK) | FLAG_WHISKERS) | breed_flag(breed),
         seed,
     };
     cfg.sanitize();

@@ -1,6 +1,6 @@
 # MongoDog
 
-An ultra-lightweight, zero-dependency Windows **desktop cat** pet that reacts live to every keyboard press, mouse click, scroll wheel, and cursor movement — with a built-in procedural cat generator, live customizer, and **zero-third-party 4-player P2P multiplayer lobbies**.
+An ultra-lightweight, zero-dependency Windows **desktop dog & cat** pet that reacts live to every keyboard press, mouse click, scroll wheel, and cursor movement — with a built-in procedural **MongoDog & Cat generator** (5 dog breeds + cat), live customizer, system tray icon, single-instance protection, and **zero-third-party 4-player P2P multiplayer lobbies**.
 
 <p align="center">
   <img src="assets/multiplayer_squad.png" alt="MongoDog 4-Player Multiplayer Squad" />
@@ -12,37 +12,38 @@ Most desktop pets ship a full game engine or web browser (50–250 MB binary, 10
 
 | Metric | MongoDog |
 |---|---|
-| **Binary size** | **~94 KB** standalone `.exe` (no DLLs, no assets, no CRT) |
-| **Idle RAM** | **~250 KB** working set (`~1.5 MB` private commit) |
+| **Binary size** | **~100 KB** standalone `.exe` (no DLLs, no assets, no CRT) |
+| **Idle RAM** | **~250 KB** trimmed working set (`~1.6 MB` private commit) |
 | **Idle CPU** | **0.0%** (animation timer stops completely when paws settle) |
 | **External dependencies** | **0** crates (only system `kernel32`, `user32`, `gdi32`, `imm32`, `shell32`, `ws2_32`) |
 | **Third-party servers** | **0** (no Google, no Cloudflare, no STUN/relays, no telemetry) |
 
 ---
 
-## Procedural Cat Generator & Presets
+## Procedural MongoDog & Cat Generator
 
-Every cat is generated mathematically at runtime with an anti-aliased 2D Signed Distance Field (SDF) renderer, per-pixel transparency (`UpdateLayeredWindow`), and seeded coat patterns.
-
-<p align="center">
-  <img src="assets/presets.png" alt="MongoDog 10 Built-in Cat Presets" />
-</p>
-
-### Live Cat Customizer
-
-Double-click your cat (or press `C` while focused, or right-click → **Customize Cat...**) to mix and match traits live — including in multiplayer, where your friends see your cat update in real time:
+Every pet is generated mathematically at runtime with an anti-aliased 2D Signed Distance Field (SDF) renderer, per-pixel transparency (`UpdateLayeredWindow`), and seeded coat patterns — including **5 distinct MongoDog breeds** plus classic cats:
 
 <p align="center">
-  <img src="assets/customizer.png" alt="MongoDog Live Cat Customizer" />
+  <img src="assets/presets.png" alt="MongoDog 12 Built-in Dog & Cat Presets" />
 </p>
 
+### Live Studio Customizer
+
+Double-click your pet (or press `C` while focused, or right-click → **Customize Pet...**) to mix and match breeds and traits live — including in multiplayer, where your friends see your pet update in real time:
+
+<p align="center">
+  <img src="assets/customizer.png" alt="MongoDog Studio Live Customizer" />
+</p>
+
+- **6 Procedural Breeds:** Puppy (Golden/Lab/Dalmatian floppy ears), Shiba (fluffy cheeks + eyebrow dots), Corgi (tall oversized ears), Hound (long droopy Beagle/Spaniel ears), Pug (folded ears + squishy dark snout mask), and Cat
 - **8 Coat Patterns:** Solid, Tuxedo, Tabby, Calico, Siamese, Bicolor, Spotted, Ombre (with unique procedural seed variation)
 - **16 Fur & Accent Colors** + **6 Eye Styles** × **10 Eye Colors** + **5 Mouths**
 - **9 Hats:** Beanie, Crown, Headset, Sprout, Top Hat, Witch Hat, Halo, Bow, None
 - **5 Glasses:** Round, Shades, Heart, Monocle, None
 - **5 Collars:** Bell, Bowtie, Scarf, Bandana, None
 - **5 Interactive Desks:** Drums, Keyboard & Mouse, Piano, DJ Decks, Clean Desk
-- **10 Curated Presets** + 1-click **Random** aesthetic cat generator
+- **12 Curated Presets** (8 MongoDogs + 4 Cats) + 1-click **Random** aesthetic generator
 
 ---
 

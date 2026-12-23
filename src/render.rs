@@ -9,7 +9,7 @@ pub const BASE_W: i32 = 220;
 pub const BASE_H: i32 = 160;
 pub const MULTI_STEP_W: i32 = 198;
 pub const TOP_BAR_H: i32 = 18;
-pub const DRAWER_H: i32 = 240;
+pub const DRAWER_H: i32 = 254;
 
 const DESK_COS: f32 = 0.9955;
 const DESK_SIN: f32 = 0.0948;
@@ -32,7 +32,7 @@ pub enum DrawerHit {
     LobbyBadge,
 }
 
-pub const DRAWER_ROW_COUNT: u8 = 13;
+pub const DRAWER_ROW_COUNT: u8 = 14;
 
 pub fn scale_factor_of(scale: u8) -> f32 {
     match scale {
@@ -332,30 +332,77 @@ impl DrawCtx {
     }
 }
 
-fn cat_body_sdf(lx: f32, ly: f32, bounce: f32, ear_wiggle: f32) -> f32 {
+fn pet_body_sdf(lx: f32, ly: f32, breed: u8, bounce: f32, ear_wiggle: f32) -> f32 {
+    let (head_rx, head_ry) = match breed {
+        BREED_PUG => (48.0, 35.5),
+        BREED_HOUND => (44.5, 35.0),
+        BREED_SHIBA | BREED_CORGI => (47.5, 34.5),
+        _ => (46.5, 34.5),
+    };
     let head = sd_rot_ellipse(
-        lx, ly, 111.0, 75.0 + bounce * 0.85, 46.5 + bounce * 0.65, 34.5 - bounce * 0.4, DESK_COS, DESK_SIN,
+        lx, ly, 111.0, 75.0 + bounce * 0.85, head_rx + bounce * 0.65, head_ry - bounce * 0.4, DESK_COS, DESK_SIN,
     );
     let torso = sd_rot_ellipse(
         lx, ly, 110.0, 106.0 + bounce * 0.55, 54.0 + bounce * 0.5, 30.0, DESK_COS, DESK_SIN,
     );
     let mut body = smin(head, torso, 12.0);
 
-    let ear_l = sd_triangle(
-        lx, ly,
-        72.0, 57.0 + bounce * 0.7,
-        77.5 - ear_wiggle * 0.6, 29.0 + bounce * 0.9 + ear_wiggle,
-        98.5, 46.0 + bounce * 0.8,
-    ) - 5.2;
-    let ear_r = sd_triangle(
-        lx, ly,
-        125.0, 48.5 + bounce * 0.8,
-        145.5 + ear_wiggle * 0.6, 32.5 + bounce * 0.9 - ear_wiggle,
-        149.5, 60.5 + bounce * 0.7,
-    ) - 5.2;
-
-    body = smin(body, ear_l, 5.5);
-    body = smin(body, ear_r, 5.5);
+    match breed {
+        BREED_CAT => {
+            let ear_l = sd_triangle(
+                lx, ly,
+                72.0, 57.0 + bounce * 0.7,
+                77.5 - ear_wiggle * 0.6, 29.0 + bounce * 0.9 + ear_wiggle,
+                98.5, 46.0 + bounce * 0.8,
+            ) - 5.2;
+            let ear_r = sd_triangle(
+                lx, ly,
+                125.0, 48.5 + bounce * 0.8,
+                145.5 + ear_wiggle * 0.6, 32.5 + bounce * 0.9 - ear_wiggle,
+                149.5, 60.5 + bounce * 0.7,
+            ) - 5.2;
+            body = smin(body, minf(ear_l, ear_r), 5.5);
+        }
+        BREED_SHIBA => {
+            // Plumper rounded upright dog ears + fluffy Shiba cheeks
+            let ear_l = sd_triangle(
+                lx, ly,
+                70.0, 57.0 + bounce * 0.7,
+                74.0 - ear_wiggle * 0.6, 28.0 + bounce * 0.9 + ear_wiggle,
+                98.0, 45.0 + bounce * 0.8,
+            ) - 6.8;
+            let ear_r = sd_triangle(
+                lx, ly,
+                124.0, 48.0 + bounce * 0.8,
+                149.0 + ear_wiggle * 0.6, 31.5 + bounce * 0.9 - ear_wiggle,
+                152.0, 60.5 + bounce * 0.7,
+            ) - 6.8;
+            let cheek_l = sd_ellipse(lx, ly, 69.0, 82.5 + bounce * 0.8, 13.0, 10.0);
+            let cheek_r = sd_ellipse(lx, ly, 153.5, 86.0 + bounce * 0.8, 13.0, 10.0);
+            body = smin(body, minf(ear_l, ear_r), 6.5);
+            body = smin(body, minf(cheek_l, cheek_r), 6.0);
+        }
+        BREED_CORGI => {
+            // Iconic huge tall rounded Corgi ears + plump cheeks!
+            let ear_l = sd_rot_ellipse(
+                lx, ly,
+                75.5 - ear_wiggle * 0.7, 36.5 + bounce * 0.9 + ear_wiggle,
+                13.5, 22.5, 0.92, -0.39,
+            );
+            let ear_r = sd_rot_ellipse(
+                lx, ly,
+                147.0 + ear_wiggle * 0.7, 40.0 + bounce * 0.9 - ear_wiggle,
+                13.5, 22.5, 0.92, 0.39,
+            );
+            let cheek_l = sd_ellipse(lx, ly, 71.0, 83.0 + bounce * 0.8, 11.5, 9.5);
+            let cheek_r = sd_ellipse(lx, ly, 151.5, 86.5 + bounce * 0.8, 11.5, 9.5);
+            body = smin(body, minf(ear_l, ear_r), 6.0);
+            body = smin(body, minf(cheek_l, cheek_r), 5.5);
+        }
+        _ => {
+            // PUPPY / HOUND / PUG: floppy & folded ears are layered cleanly on top with crisp outlines!
+        }
+    }
 
     let clip = ly - (desk_top_y(lx) + 9.0);
     smax(body, clip, 2.5)
@@ -581,11 +628,12 @@ fn render_single_cat(
     // 1. Desk drop shadow
     ctx.rbox(canvas, 110.0, 129.0, 92.0, 9.0, 7.0, DESK_COS, DESK_SIN, Rgb::new(12, 14, 22), Rgb::new(12, 14, 22), 0.0, 0.22);
 
-    // 2. Cat Head + Ears + Torso with procedural coat pattern
+    // 2. Pet Head + Ears + Torso with procedural coat pattern
+    let breed = cfg.breed();
     {
-        let px0 = maxf(floorf(48.0 * s + x_off_px), 0.0) as i32;
-        let py0 = maxf(floorf(18.0 * s + y_off_px), 0.0) as i32;
-        let px1 = minf(floorf(174.0 * s + x_off_px) + 1.0, canvas.width as f32) as i32;
+        let px0 = maxf(floorf(36.0 * s + x_off_px), 0.0) as i32;
+        let py0 = maxf(floorf(8.0 * s + y_off_px), 0.0) as i32;
+        let px1 = minf(floorf(186.0 * s + x_off_px) + 1.0, canvas.width as f32) as i32;
         let py1 = minf(floorf(130.0 * s + y_off_px) + 1.0, canvas.height as f32) as i32;
         let inv_s = 1.0 / s;
         let aa = inv_s * 1.1;
@@ -600,7 +648,7 @@ fn render_single_cat(
                 if ctx.flip_w > 0.0 {
                     lx = ctx.flip_w - lx;
                 }
-                let d = cat_body_sdf(lx, ly, bounce, ear_wiggle);
+                let d = pet_body_sdf(lx, ly, breed, bounce, ear_wiggle);
                 let outer = d - stroke_w;
                 if outer < aa + if dark_fur { 1.4 } else { 0.0 } {
                     if dark_fur && outer > -aa {
@@ -626,17 +674,86 @@ fn render_single_cat(
         }
     }
 
-    // 3. Inner Ears
+    // 3. Breed-specific Ears (upright inner ears OR crisp outlined floppy/folded dog ears!)
     let inner_ear = cfg.inner_ear_rgb();
-    ctx.fill(canvas, 68.0, 28.0, 152.0, 65.0, inner_ear, 0.92, |lx, ly| {
-        let il = sd_triangle(
-            lx, ly, 77.5, 51.5 + bounce * 0.75, 80.5 - ear_wiggle * 0.4, 35.5 + bounce * 0.9 + ear_wiggle, 92.0, 45.5 + bounce * 0.8,
-        ) - 2.2;
-        let ir = sd_triangle(
-            lx, ly, 129.5, 48.0 + bounce * 0.8, 141.5 + ear_wiggle * 0.4, 38.5 + bounce * 0.9 - ear_wiggle, 144.0, 54.5 + bounce * 0.75,
-        ) - 2.2;
-        minf(il, ir)
-    });
+    let floppy_ear_col = match cfg.pattern {
+        3 | 4 | 5 | 6 => cfg.accent_rgb(),
+        _ => {
+            if dark_fur {
+                cfg.fur_rgb().lighten(0.08)
+            } else {
+                cfg.fur_rgb().darken(0.18)
+            }
+        }
+    };
+    match breed {
+        BREED_CAT | BREED_SHIBA => {
+            ctx.fill(canvas, 68.0, 26.0, 154.0, 65.0, inner_ear, 0.92, |lx, ly| {
+                let il = sd_triangle(
+                    lx, ly, 77.5, 51.5 + bounce * 0.75, 80.5 - ear_wiggle * 0.4, 35.5 + bounce * 0.9 + ear_wiggle, 92.0, 45.5 + bounce * 0.8,
+                ) - 2.2;
+                let ir = sd_triangle(
+                    lx, ly, 129.5, 48.0 + bounce * 0.8, 141.5 + ear_wiggle * 0.4, 38.5 + bounce * 0.9 - ear_wiggle, 144.0, 54.5 + bounce * 0.75,
+                ) - 2.2;
+                minf(il, ir)
+            });
+        }
+        BREED_CORGI => {
+            ctx.ellipse(canvas, 76.5 - ear_wiggle * 0.6, 39.0 + bounce * 0.9 + ear_wiggle, 7.2, 14.5, 0.92, -0.39, inner_ear, inner_ear, 0.0, 0.90);
+            ctx.ellipse(canvas, 146.0 + ear_wiggle * 0.6, 42.5 + bounce * 0.9 - ear_wiggle, 7.2, 14.5, 0.92, 0.39, inner_ear, inner_ear, 0.0, 0.90);
+        }
+        BREED_PUPPY => {
+            // Soft floppy Golden / Labrador / Dalmatian ears that bounce when slapping!
+            ctx.ellipse(canvas, 62.5 - ear_wiggle * 0.9, 68.5 + bounce * 0.8 + ear_wiggle * 1.3, 13.5, 22.0, 0.94, 0.34, floppy_ear_col, outline, 2.6, 1.0);
+            ctx.ellipse(canvas, 159.5 + ear_wiggle * 0.9, 72.0 + bounce * 0.8 - ear_wiggle * 1.3, 13.5, 22.0, 0.94, -0.34, floppy_ear_col, outline, 2.6, 1.0);
+        }
+        BREED_HOUND => {
+            // Extra-long velvety droopy Beagle / Spaniel hound ears!
+            ctx.ellipse(canvas, 59.5 - ear_wiggle * 1.0, 79.0 + bounce * 0.8 + ear_wiggle * 1.6, 14.2, 28.0, 0.97, 0.24, floppy_ear_col, outline, 2.6, 1.0);
+            ctx.ellipse(canvas, 162.5 + ear_wiggle * 1.0, 82.0 + bounce * 0.8 - ear_wiggle * 1.6, 14.2, 28.0, 0.97, -0.24, floppy_ear_col, outline, 2.6, 1.0);
+        }
+        BREED_PUG => {
+            // Classic folded-down triangular dark pug ears + cute forehead wrinkle!
+            let pug_ear = if dark_fur { cfg.fur_rgb().lighten(0.1) } else { Rgb::new(50, 42, 44) };
+            ctx.stroke(canvas, 50.0, 36.0, 172.0, 74.0, pug_ear, outline, 2.5, |lx, ly| {
+                let l = sd_triangle(
+                    lx, ly,
+                    70.0 - ear_wiggle * 0.4, 44.0 + bounce * 0.8 + ear_wiggle * 0.6,
+                    88.0, 44.5 + bounce * 0.85,
+                    59.0 - ear_wiggle * 0.7, 65.5 + bounce * 0.8 + ear_wiggle,
+                ) - 3.6;
+                let r = sd_triangle(
+                    lx, ly,
+                    152.0 + ear_wiggle * 0.4, 47.0 + bounce * 0.8 - ear_wiggle * 0.6,
+                    134.0, 47.0 + bounce * 0.85,
+                    163.0 + ear_wiggle * 0.7, 68.5 + bounce * 0.8 - ear_wiggle,
+                ) - 3.6;
+                minf(l, r)
+            });
+            // Cute pug forehead wrinkle
+            let wr_col = if dark_fur { Rgb::new(90, 96, 116) } else { outline };
+            ctx.fill(canvas, 98.0, 50.0, 125.0, 62.0, wr_col, 0.55, |lx, ly| {
+                sd_quad_curve(lx, ly, 102.0, 57.0 + bounce * 0.9, 111.0, 53.5 + bounce * 0.9, 120.5, 58.0 + bounce * 0.9) - 1.1
+            });
+        }
+        _ => {}
+    }
+
+    // 3b. Dog Snout / Muzzle cushion (before eyes & mouth!)
+    if cfg.is_dog() {
+        if breed == BREED_PUG {
+            let mask_col = if dark_fur { cfg.fur_rgb().darken(0.25) } else { Rgb::new(56, 48, 50) };
+            ctx.ellipse(canvas, 111.0, 81.5 + bounce * 0.88, 22.0, 14.0, DESK_COS, DESK_SIN, mask_col, mask_col, 0.0, 0.82);
+        } else {
+            let snout_col = if dark_fur {
+                cfg.accent_rgb().mix(cfg.fur_rgb(), 0.35)
+            } else {
+                cfg.fur_rgb().mix(Rgb::new(255, 250, 240), 0.62)
+            };
+            let srx = if breed == BREED_SHIBA || breed == BREED_CORGI { 23.0 } else { 19.5 };
+            ctx.ellipse(canvas, 111.0, 82.0 + bounce * 0.88, srx, 12.5, DESK_COS, DESK_SIN, snout_col, snout_col, 0.0, 0.86);
+        }
+    }
 
     // 4. Cheek Blush
     if let Some(blush_col) = cfg.blush_rgb() {
@@ -657,14 +774,25 @@ fn render_single_cat(
     // 6. Nose & Mouth
     draw_mouth(canvas, ctx, cfg, anim, bounce, outline);
 
-    // 7. Whiskers
+    // 7. Cat Whiskers OR Cute Dog Eyebrow Dots!
     if cfg.whiskers() {
-        let wcol = if dark_fur { Rgb::new(175, 184, 210) } else { outline };
         let b = bounce * 0.8;
-        ctx.seg(canvas, 54.0, 72.5 + b, 68.0, 74.5 + b, 1.1, wcol, 0.88);
-        ctx.seg(canvas, 52.0, 81.5 + b, 67.5, 80.5 + b, 1.1, wcol, 0.88);
-        ctx.seg(canvas, 154.0, 78.5 + b, 169.0, 77.5 + b, 1.1, wcol, 0.88);
-        ctx.seg(canvas, 154.0, 84.5 + b, 168.5, 87.5 + b, 1.1, wcol, 0.88);
+        if cfg.is_dog() {
+            // Expressive Shiba / Puppy eyebrow dots above the eyes!
+            let brow_col = if cfg.fur_rgb().luma() < 140 {
+                Rgb::new(248, 232, 204)
+            } else {
+                cfg.fur_rgb().darken(0.32)
+            };
+            ctx.ellipse(canvas, 89.5, 56.5 + b, 4.4, 2.4, 0.98, -0.18, brow_col, brow_col, 0.0, 0.92);
+            ctx.ellipse(canvas, 132.5, 59.5 + b, 4.4, 2.4, 0.98, 0.18, brow_col, brow_col, 0.0, 0.92);
+        } else {
+            let wcol = if dark_fur { Rgb::new(175, 184, 210) } else { outline };
+            ctx.seg(canvas, 54.0, 72.5 + b, 68.0, 74.5 + b, 1.1, wcol, 0.88);
+            ctx.seg(canvas, 52.0, 81.5 + b, 67.5, 80.5 + b, 1.1, wcol, 0.88);
+            ctx.seg(canvas, 154.0, 78.5 + b, 169.0, 77.5 + b, 1.1, wcol, 0.88);
+            ctx.seg(canvas, 154.0, 84.5 + b, 168.5, 87.5 + b, 1.1, wcol, 0.88);
+        }
     }
 
     // 8. Collar / Glasses / Hat / Desk / Paws
@@ -855,9 +983,59 @@ fn draw_mouth(
     outline: Rgb,
 ) {
     let dark_fur = cfg.fur_rgb().luma() < 55;
-    let line_col = if dark_fur { Rgb::new(230, 234, 246) } else { outline };
+    let is_pug = cfg.breed() == BREED_PUG;
+    let line_col = if dark_fur || is_pug {
+        Rgb::new(236, 240, 248)
+    } else {
+        outline
+    };
     let nx = 111.0;
     let ny = 75.5 + bounce * 0.9;
+
+    if cfg.is_dog() {
+        // Big glossy button dog nose + wet shine!
+        let nose_col = if dark_fur {
+            Rgb::new(66, 60, 70)
+        } else {
+            Rgb::new(34, 28, 30)
+        };
+        let nrx = if is_pug { 7.2 } else { 6.2 };
+        let nry = if is_pug { 4.4 } else { 4.1 };
+        ctx.ellipse(canvas, nx, ny + 0.5, nrx, nry, DESK_COS, DESK_SIN, nose_col, outline, 0.9, 1.0);
+        ctx.ellipse(canvas, nx - 2.1, ny - 0.8, 2.0, 1.1, 0.96, -0.25, Rgb::new(255, 255, 255), Rgb::new(255, 255, 255), 0.0, 0.65);
+
+        // Short vertical philtrum line under nose
+        ctx.seg(canvas, nx, ny + 4.3, nx, ny + 7.2, 1.05, line_col, 0.95);
+
+        let excited = anim.is_excited() || (anim.left_paw_down() && anim.right_paw_down());
+        if excited || cfg.mouth_style == 2 {
+            // Happy dog tongue sticking out!
+            let tw = if excited { 5.4 } else { 4.4 };
+            let th = if excited { 6.8 } else { 5.8 };
+            ctx.ellipse(canvas, nx + 0.4, ny + 10.6, tw, th, 1.0, 0.0, Rgb::new(255, 126, 152), outline, 1.25, 1.0);
+            ctx.seg(canvas, nx + 0.4, ny + 7.6, nx + 0.4, ny + 13.0, 0.85, Rgb::new(212, 86, 114), 0.75);
+        }
+
+        match cfg.mouth_style {
+            1 => {
+                ctx.fill(canvas, 96.0, 76.0, 127.0, 95.0, line_col, 1.0, |lx, ly| {
+                    sd_quad_curve(lx, ly, nx - 8.5, ny + 7.4, nx + 1.0, ny + 10.6, nx + 10.5, ny + 4.8) - 1.35
+                });
+            }
+            3 if !excited => {
+                ctx.ellipse(canvas, nx, ny + 9.2, 4.0, 4.4, 1.0, 0.0, Rgb::new(240, 118, 142), line_col, 1.25, 1.0);
+            }
+            _ => {
+                // Classic joyful dog jowl smile
+                ctx.fill(canvas, 94.0, 76.0, 128.0, 96.0, line_col, 1.0, |lx, ly| {
+                    let l = sd_quad_curve(lx, ly, nx - 9.8, ny + 6.4, nx - 4.8, ny + 11.0, nx, ny + 6.8) - 1.3;
+                    let r = sd_quad_curve(lx, ly, nx, ny + 6.8, nx + 5.0, ny + 11.4, nx + 9.8, ny + 7.0) - 1.3;
+                    minf(l, r)
+                });
+            }
+        }
+        return;
+    }
 
     if cfg.mouth_style != 4 {
         ctx.fill(canvas, 104.0, 70.0, 118.0, 83.0, Rgb::new(246, 142, 162), 1.0, |lx, ly| {
@@ -1390,7 +1568,7 @@ fn draw_customizer_drawer(canvas: &mut Canvas, state: &State, squad_h: i32, ui_s
         1.0,
     );
 
-    draw_text(canvas, dx + 12 * ui_s, dy + 8 * ui_s, b"CAT CUSTOMIZER", ui_s, Rgb::new(150, 212, 255), 1.0);
+    draw_text(canvas, dx + 12 * ui_s, dy + 8 * ui_s, b"MONGODOG STUDIO", ui_s, Rgb::new(150, 212, 255), 1.0);
     let x_col = if hover == DrawerHit::Done { Rgb::new(255, 118, 134) } else { Rgb::new(160, 170, 194) };
     draw_text(canvas, dx + (dw - 20) * ui_s, dy + 8 * ui_s, b"X", ui_s, x_col, 1.0);
 
@@ -1402,8 +1580,9 @@ fn draw_customizer_drawer(canvas: &mut Canvas, state: &State, squad_h: i32, ui_s
         None => b"CUSTOM",
     };
 
-    let rows: [(&[u8], &[u8], Option<Rgb>); 13] = [
+    let rows: [(&[u8], &[u8], Option<Rgb>); 14] = [
         (b"PRESET", preset_name, None),
+        (b"BREED", BREED_NAMES[cfg.breed() as usize], None),
         (b"PATTERN", PATTERN_NAMES[(cfg.pattern % PATTERN_COUNT) as usize], None),
         (b"FUR", FUR_PALETTE[(cfg.fur_color % FUR_COUNT) as usize].0, Some(cfg.fur_rgb())),
         (b"ACCENT", FUR_PALETTE[(cfg.accent_color % FUR_COUNT) as usize].0, Some(cfg.accent_rgb())),
@@ -1484,7 +1663,8 @@ fn draw_customizer_drawer(canvas: &mut Canvas, state: &State, squad_h: i32, ui_s
     }
 }
 
-/// Render a high-contrast, zoomed-in 32x32 procedural cat-head icon for the Windows system tray.
+/// Render a high-contrast, zoomed-in 32x32 procedural pet-head icon for the Windows system tray.
+/// Matches both the user's chosen fur/pattern colors and their exact MongoDog breed or Cat!
 pub fn render_tray_icon(canvas: &mut Canvas, cat: CatConfig) {
     canvas.clear();
     let ctx = DrawCtx {
@@ -1493,55 +1673,105 @@ pub fn render_tray_icon(canvas: &mut Canvas, cat: CatConfig) {
         y_off_px: 0.0,
         flip_w: 0.0,
     };
+    let breed = cat.breed();
     let fur = cat.fur_rgb();
     let accent = cat.accent_rgb();
-    let outline = if fur.luma() < 58 {
+    let dark_fur = fur.luma() < 58;
+    let outline = if dark_fur {
         Rgb::new(226, 232, 246)
     } else {
         Rgb::new(34, 26, 28)
     };
     let ear_inner = cat.inner_ear_rgb();
 
-    // Cat head + pointy ears silhouette with crisp outline (pops on both dark and light taskbars)
-    ctx.stroke(canvas, 1.0, 1.0, 31.0, 31.0, fur, outline, 1.8, |x, y| {
-        let head = sd_ellipse(x, y, 16.0, 19.2, 11.4, 9.4);
-        let ear_l = sd_triangle(x, y, 5.4, 15.0, 7.2, 4.0, 14.0, 11.2) - 1.0;
-        let ear_r = sd_triangle(x, y, 26.6, 15.0, 24.8, 4.0, 18.0, 11.2) - 1.0;
-        smin(head, minf(ear_l, ear_r), 2.2)
+    // Head + upright ears (for Cat / Shiba / Corgi) or clean round dog head (for Puppy / Hound / Pug)
+    ctx.stroke(canvas, 1.0, 1.0, 31.0, 31.0, fur, outline, 1.7, |x, y| {
+        let head = sd_ellipse(x, y, 16.0, 18.8, 10.8, 9.2);
+        match breed {
+            BREED_CAT | BREED_SHIBA => {
+                let ear_l = sd_triangle(x, y, 5.6, 15.0, 7.2, 4.0, 14.0, 11.2) - 1.1;
+                let ear_r = sd_triangle(x, y, 26.4, 15.0, 24.8, 4.0, 18.0, 11.2) - 1.1;
+                smin(head, minf(ear_l, ear_r), 2.2)
+            }
+            BREED_CORGI => {
+                let ear_l = sd_rot_ellipse(x, y, 8.2, 9.2, 3.8, 6.4, 0.92, -0.39);
+                let ear_r = sd_rot_ellipse(x, y, 23.8, 9.2, 3.8, 6.4, 0.92, 0.39);
+                smin(head, minf(ear_l, ear_r), 2.0)
+            }
+            _ => head,
+        }
     });
 
-    // Subtle forehead stripe when patterned
-    if cat.pattern != 0 {
-        ctx.seg(canvas, 16.0, 10.6, 16.0, 14.0, 1.0, accent, 0.78);
-        ctx.seg(canvas, 12.6, 11.2, 13.4, 13.8, 0.85, accent, 0.78);
-        ctx.seg(canvas, 19.4, 11.2, 18.6, 13.8, 0.85, accent, 0.78);
+    // Floppy / folded dog ears layered cleanly on top
+    let floppy_col = match cat.pattern {
+        3 | 4 | 5 | 6 => accent,
+        _ => if dark_fur { fur.lighten(0.1) } else { fur.darken(0.22) },
+    };
+    match breed {
+        BREED_CAT | BREED_SHIBA => {
+            ctx.fill(canvas, 6.0, 5.0, 26.0, 14.0, ear_inner, 0.92, |x, y| {
+                let l = sd_triangle(x, y, 7.4, 12.6, 8.2, 6.8, 12.2, 10.8);
+                let r = sd_triangle(x, y, 24.6, 12.6, 23.8, 6.8, 19.8, 10.8);
+                minf(l, r)
+            });
+        }
+        BREED_CORGI => {
+            ctx.ellipse(canvas, 8.5, 9.6, 1.9, 4.1, 0.92, -0.39, ear_inner, ear_inner, 0.0, 0.9);
+            ctx.ellipse(canvas, 23.5, 9.6, 1.9, 4.1, 0.92, 0.39, ear_inner, ear_inner, 0.0, 0.9);
+        }
+        BREED_PUPPY => {
+            ctx.ellipse(canvas, 5.2, 17.5, 3.6, 6.2, 0.94, 0.34, floppy_col, outline, 1.5, 1.0);
+            ctx.ellipse(canvas, 26.8, 17.5, 3.6, 6.2, 0.94, -0.34, floppy_col, outline, 1.5, 1.0);
+        }
+        BREED_HOUND => {
+            ctx.ellipse(canvas, 4.8, 20.0, 3.8, 8.0, 0.97, 0.24, floppy_col, outline, 1.5, 1.0);
+            ctx.ellipse(canvas, 27.2, 20.0, 3.8, 8.0, 0.97, -0.24, floppy_col, outline, 1.5, 1.0);
+        }
+        BREED_PUG => {
+            let pug_ear = if dark_fur { fur.lighten(0.12) } else { Rgb::new(48, 40, 42) };
+            ctx.stroke(canvas, 2.0, 7.0, 30.0, 20.0, pug_ear, outline, 1.4, |x, y| {
+                let l = sd_triangle(x, y, 6.2, 10.2, 11.4, 10.6, 3.8, 16.8) - 1.0;
+                let r = sd_triangle(x, y, 25.8, 10.2, 20.6, 10.6, 28.2, 16.8) - 1.0;
+                minf(l, r)
+            });
+        }
+        _ => {}
     }
 
-    // Inner pink ears
-    ctx.fill(canvas, 6.0, 5.0, 26.0, 14.0, ear_inner, 0.92, |x, y| {
-        let l = sd_triangle(x, y, 7.4, 12.6, 8.2, 6.8, 12.2, 10.8);
-        let r = sd_triangle(x, y, 24.6, 12.6, 23.8, 6.8, 19.8, 10.8);
-        minf(l, r)
-    });
-
-    // Rosy cheeks
-    let blush = Rgb::new(244, 132, 158);
-    ctx.ellipse(canvas, 7.8, 22.0, 2.2, 1.3, 1.0, 0.0, blush, blush, 0.0, 0.48);
-    ctx.ellipse(canvas, 24.2, 22.0, 2.2, 1.3, 1.0, 0.0, blush, blush, 0.0, 0.48);
+    // Dog muzzle cushion / Pug dark mask
+    if cat.is_dog() {
+        let snout = if breed == BREED_PUG {
+            Rgb::new(56, 48, 50)
+        } else if dark_fur {
+            accent.mix(fur, 0.35)
+        } else {
+            fur.mix(Rgb::new(255, 250, 240), 0.65)
+        };
+        ctx.ellipse(canvas, 16.0, 22.0, 6.2, 4.2, 1.0, 0.0, snout, snout, 0.0, 0.88);
+    }
 
     // Eyes + white sparkles
-    let eye_col = if fur.luma() < 58 {
+    let eye_col = if dark_fur {
         cat.eye_rgb().lighten(0.25)
     } else {
         Rgb::new(28, 24, 30)
     };
     let white = Rgb::new(255, 255, 255);
-    ctx.circle(canvas, 11.4, 18.8, 2.3, eye_col, eye_col, 0.0, 1.0);
-    ctx.circle(canvas, 20.6, 18.8, 2.3, eye_col, eye_col, 0.0, 1.0);
-    ctx.circle(canvas, 10.6, 17.9, 0.85, white, white, 0.0, 0.95);
-    ctx.circle(canvas, 19.8, 17.9, 0.85, white, white, 0.0, 0.95);
+    ctx.circle(canvas, 11.4, 18.2, 2.2, eye_col, eye_col, 0.0, 1.0);
+    ctx.circle(canvas, 20.6, 18.2, 2.2, eye_col, eye_col, 0.0, 1.0);
+    ctx.circle(canvas, 10.6, 17.3, 0.8, white, white, 0.0, 0.95);
+    ctx.circle(canvas, 19.8, 17.3, 0.8, white, white, 0.0, 0.95);
 
-    // Cute nose
-    let nose = Rgb::new(242, 126, 154);
-    ctx.ellipse(canvas, 16.0, 22.0, 1.9, 1.25, 1.0, 0.0, nose, nose, 0.0, 1.0);
+    // Nose (big glossy dog nose vs cute pink cat nose!)
+    if cat.is_dog() {
+        let nose = if dark_fur { Rgb::new(82, 78, 92) } else { Rgb::new(32, 26, 28) };
+        ctx.ellipse(canvas, 16.0, 21.4, 2.8, 1.9, 1.0, 0.0, nose, nose, 0.0, 1.0);
+        if breed == BREED_PUG || cat.mouth_style == 2 {
+            let pink = Rgb::new(250, 124, 152);
+            ctx.ellipse(canvas, 16.0, 25.0, 1.8, 1.9, 1.0, 0.0, pink, pink, 0.0, 1.0);
+        }
+    } else {
+        let nose = Rgb::new(242, 126, 154);
+        ctx.ellipse(canvas, 16.0, 21.8, 1.9, 1.25, 1.0, 0.0, nose, nose, 0.0, 1.0);
+    }
 }

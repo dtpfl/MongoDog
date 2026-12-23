@@ -81,8 +81,10 @@ mod tests {
     fn random_generator_produces_valid_diverse_cats() {
         let base = CatConfig::default();
         let mut unique_hashes = std::collections::HashSet::new();
+        let mut breeds_seen = std::collections::HashSet::new();
         for seed in 1u32..=200 {
             let c = generate_random_cat(seed * 7919, base);
+            assert!(c.breed() < BREED_COUNT);
             assert!(c.pattern < PATTERN_COUNT);
             assert!(c.fur_color < FUR_COUNT);
             assert!(c.accent_color < FUR_COUNT);
@@ -93,9 +95,11 @@ mod tests {
             assert!(c.glasses < GLASSES_COUNT);
             assert!(c.collar < COLLAR_COUNT);
             assert!(c.prop < PROP_COUNT);
-            unique_hashes.insert((c.pattern, c.fur_color, c.hat, c.prop, c.seed));
+            breeds_seen.insert(c.breed());
+            unique_hashes.insert((c.breed(), c.pattern, c.fur_color, c.hat, c.prop, c.seed));
         }
         assert!(unique_hashes.len() > 180);
+        assert_eq!(breeds_seen.len(), BREED_COUNT as usize, "generator should cover all dog breeds + cat");
     }
 
     #[test]
@@ -164,7 +168,7 @@ mod tests {
 
             let mut guest_st = State::default();
             guest_st.player_name = *b"GUEST\0\0\0";
-            guest_st.cat.apply_preset(3); // Orange Chaos
+            guest_st.cat.apply_preset(1); // Doge Shiba (Sprout hat, Shiba breed)
             let mut guest_anim = InputAnim::new();
 
             // 1. Guest sends JOIN -> Host receives & sends WELCOME -> Guest receives WELCOME
@@ -173,7 +177,8 @@ mod tests {
             assert!(host.poll_incoming(host_st.cat, &host_st.player_name, 99, &host_anim, 1015));
             assert_eq!(host.total_cats(), 2);
             assert_eq!(host.peers[0].name_slice(), b"GUEST");
-            assert_eq!(host.peers[0].cat.hat, 4); // Sprout from Orange Chaos
+            assert_eq!(host.peers[0].cat.breed(), BREED_SHIBA);
+            assert_eq!(host.peers[0].cat.hat, 4); // Sprout from Doge Shiba
 
             std::thread::sleep(std::time::Duration::from_millis(15));
             assert!(guest.poll_incoming(guest_st.cat, &guest_st.player_name, 50, &guest_anim, 1030));
@@ -181,12 +186,14 @@ mod tests {
             assert_eq!(guest.total_cats(), 2);
             assert_eq!(guest.peers[0].name_slice(), b"HOST");
 
-            // 2. Guest changes hat to Crown (2) and slaps a key!
+            // 2. Guest changes breed to Pug, hat to Crown (2), and slaps a key!
+            guest_st.cat.set_breed(BREED_PUG);
             guest_st.cat.hat = 2;
             guest_anim.on_key_down(b'A' as u32, &mut guest_st, 1100);
             guest.send_local_state(guest_st.cat, &guest_st.player_name, guest_st.input_count, &guest_anim, 1100, true);
             std::thread::sleep(std::time::Duration::from_millis(15));
             assert!(host.poll_incoming(host_st.cat, &host_st.player_name, 99, &host_anim, 1115));
+            assert_eq!(host.peers[0].cat.breed(), BREED_PUG); // Breed synced live!
             assert_eq!(host.peers[0].cat.hat, 2); // Crown synced live!
             assert!(host.peers[0].anim.left_paw_down()); // Paw slap synced live!
             assert_eq!(host.peers[0].input_count, 1);
@@ -322,7 +329,7 @@ mod tests {
         #[cfg(target_pointer_width = "64")]
         assert_eq!(core::mem::size_of::<NOTIFYICONDATAW>(), 168);
 
-        for preset_idx in [0usize, 1usize, 3usize] {
+        for preset_idx in [0usize, 1, 2, 3, 4, 8, 9] {
             let mut opaque = 0usize;
             unsafe {
                 let hicon = create_rgba_icon(32, 32, &mut |pixels| {
