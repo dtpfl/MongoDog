@@ -130,12 +130,18 @@ pub const GMEM_MOVEABLE: u32 = 0x0002;
 pub const AF_INET: i32 = 2;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
+pub const IPPROTO_IP: i32 = 0;
 pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_UDP: i32 = 17;
+pub const IP_MULTICAST_IF: i32 = 9;
 pub const SOL_SOCKET: i32 = 0xFFFF;
 pub const SO_RCVTIMEO: i32 = 0x1006;
 pub const SO_SNDTIMEO: i32 = 0x1005;
 pub const FIONBIO: i32 = -2147195266i32; // 0x8004667E
+pub const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+pub const WSAEWOULDBLOCK: i32 = 10035;
+pub const WSAEMSGSIZE: i32 = 10040;
+pub const WSAECONNRESET: i32 = 10054;
 pub const FD_READ: i32 = 1;
 
 #[repr(C)]
@@ -505,6 +511,18 @@ unsafe extern "system" {
         optlen: i32,
     ) -> i32;
     pub fn ioctlsocket(s: SOCKET, cmd: i32, argp: *mut u32) -> i32;
+    pub fn WSAIoctl(
+        s: SOCKET,
+        dwIoControlCode: u32,
+        lpvInBuffer: *const c_void,
+        cbInBuffer: u32,
+        lpvOutBuffer: *mut c_void,
+        cbOutBuffer: u32,
+        lpcbBytesReturned: *mut u32,
+        lpOverlapped: *mut c_void,
+        lpCompletionRoutine: *const c_void,
+    ) -> i32;
+    pub fn WSAGetLastError() -> i32;
     pub fn WSAAsyncSelect(s: SOCKET, hWnd: HWND, wMsg: u32, lEvent: i32) -> i32;
     pub fn getsockname(s: SOCKET, name: *mut SOCKADDR_IN, namelen: *mut i32) -> i32;
     pub fn gethostname(name: *mut u8, namelen: i32) -> i32;

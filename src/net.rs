@@ -119,6 +119,7 @@ struct UpnpMapping {
     ctrl_path: [u8; 128],
     ctrl_len: usize,
     is_ppp: bool,
+    service_ver: u8,
     mapped_port: u16,
 }
 
@@ -131,9 +132,26 @@ impl UpnpMapping {
             ctrl_path: [0; 128],
             ctrl_len: 0,
             is_ppp: false,
+            service_ver: 1,
             mapped_port: 0,
         }
     }
+
+    fn service_urn(&self) -> &'static [u8] {
+        if self.is_ppp {
+            b"urn:schemas-upnp-org:service:WANPPPConnection:1"
+        } else if self.service_ver == 2 {
+            b"urn:schemas-upnp-org:service:WANIPConnection:2"
+        } else {
+            b"urn:schemas-upnp-org:service:WANIPConnection:1"
+        }
+    }
+}
+
+struct UpnpResult {
+    mapping: Option<UpnpMapping>,
+    ext_ip: [u8; 4],
+    cgnat: bool,
 }
 
 pub struct NetSession {
@@ -344,6 +362,7 @@ impl NetSession {
         hwnd: HWND,
         desired_port: u16,
         explicit_ext_ip: [u8; 4],
+        prefer_explicit_ip: bool,
         now: u64,
         rng_seed: u32,
     ) -> bool {
@@ -358,6 +377,7 @@ impl NetSession {
             self.set_status(b"SOCKET FAILED", now, 4000);
             return false;
         }
+        let _ = disable_udp_connreset(s);
 
         let port = if desired_port == 0 { DEFAULT_PORT } else { desired_port };
         let mut bind_addr = make_sockaddr([0, 0, 0, 0], port);
@@ -385,14 +405,18 @@ impl NetSession {
         let best_local = if vpn_ip != [0; 4] { vpn_ip } else { lan_ip };
 
         // Strictly local LAN UPnP attempt against own home router (zero third-party servers!)
-        let mut ext_ip = explicit_ext_ip;
+        let upnp_res = upnp_try_map(lan_ip, actual_port);
         let mut upnp_ok = false;
-        if let Some((mapping, router_ext_ip)) = upnp_try_map(lan_ip, actual_port) {
+        if let Some(mapping) = upnp_res.mapping {
             self.upnp = mapping;
             upnp_ok = true;
-            if ext_ip == [0; 4] && router_ext_ip != [0; 4] {
-                ext_ip = router_ext_ip;
-            }
+        }
+
+        let mut ext_ip = if prefer_explicit_ip { explicit_ext_ip } else { [0; 4] };
+        if ext_ip == [0; 4] && upnp_res.ext_ip != [0; 4] {
+            ext_ip = upnp_res.ext_ip;
+        } else if ext_ip == [0; 4] && !upnp_res.cgnat && explicit_ext_ip != [0; 4] {
+            ext_ip = explicit_ext_ip;
         }
 
         // Generate 48-bit cryptographically secure random lobby auth/encryption key via OS CSPRNG
@@ -435,8 +459,10 @@ impl NetSession {
 
         if upnp_ok && self.has_ext_ip {
             self.set_status(b"CODE COPIED (UPNP OK)", now, 5000);
+        } else if upnp_res.cgnat && vpn_ip == [0; 4] && !self.has_ext_ip {
+            self.set_status(b"CGNAT! USE VPN/LAN", now, 5500);
         } else if self.has_ext_ip {
-            self.set_status(b"CODE COPIED (EXT IP)", now, 5000);
+            self.set_status(b"CODE COPIED (NO UPNP)", now, 5000);
         } else {
             self.set_status(b"CODE COPIED (LAN/VPN)", now, 5000);
         }
@@ -475,6 +501,7 @@ impl NetSession {
             self.set_status(b"SOCKET FAILED", now, 4000);
             return false;
         }
+        let _ = disable_udp_connreset(s);
 
         let bind_addr = make_sockaddr([0, 0, 0, 0], 0);
         if bind(s, &bind_addr, mem::size_of::<SOCKADDR_IN>() as i32) == SOCKET_ERROR {
@@ -625,10 +652,18 @@ impl NetSession {
                 &mut from,
                 &mut from_len,
             );
-            if n != PKT_LEN as i32 {
+            if n == SOCKET_ERROR {
+                let err = WSAGetLastError();
+                if err == WSAECONNRESET || err == WSAEMSGSIZE {
+                    count += 1;
+                    continue;
+                }
                 break;
             }
             count += 1;
+            if n != PKT_LEN as i32 {
+                continue;
+            }
 
             let Some((pkt_type, slot, seq, payload)) = parse_wire_packet(&pkt, &self.key) else {
                 continue; // Silently drop unauthenticated / malformed traffic
@@ -1461,6 +1496,24 @@ pub fn format_ipv4(ip: [u8; 4], out: &mut [u8], pos: &mut usize) {
     push_u64(ip[3] as u64, out, pos);
 }
 
+/// Disable Winsock `WSAECONNRESET` on UDP sockets so ICMP Port Unreachable from one peer
+/// (e.g. a guest probing an unreachable LAN IP) never aborts `recvfrom()` for other packets.
+pub unsafe fn disable_udp_connreset(s: SOCKET) -> bool {
+    let disable: u32 = 0;
+    let mut bytes_returned: u32 = 0;
+    WSAIoctl(
+        s,
+        SIO_UDP_CONNRESET,
+        &disable as *const u32 as *const core::ffi::c_void,
+        4,
+        core::ptr::null_mut(),
+        0,
+        &mut bytes_returned,
+        core::ptr::null_mut(),
+        core::ptr::null(),
+    ) == 0
+}
+
 fn is_private_lan_ip(ip: [u8; 4]) -> bool {
     ip[0] == 10
         || (ip[0] == 192 && ip[1] == 168)
@@ -1468,43 +1521,81 @@ fn is_private_lan_ip(ip: [u8; 4]) -> bool {
         || (ip[0] == 169 && ip[1] == 254)
 }
 
+fn is_cgnat_ip(ip: [u8; 4]) -> bool {
+    ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127
+}
+
 fn is_vpn_overlay_ip(ip: [u8; 4]) -> bool {
-    // Tailscale CGNAT (100.64.0.0/10) or Radmin VPN (26.0.0.0/8)
-    (ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127) || ip[0] == 26
+    // Tailscale (100.64.0.0/10) or Radmin VPN (26.0.0.0/8)
+    is_cgnat_ip(ip) || ip[0] == 26
+}
+
+fn is_preferred_lan_ip(ip: [u8; 4]) -> bool {
+    (ip[0] == 192 && ip[1] == 168) || ip[0] == 10
 }
 
 /// Strictly local Windows interface IPv4 lookup (ZERO external packets sent!).
 unsafe fn detect_local_ipv4s() -> ([u8; 4], [u8; 4]) {
-    let mut host = [0u8; 128];
-    if gethostname(host.as_mut_ptr(), host.len() as i32) != 0 {
-        return ([0; 4], [0; 4]);
-    }
-    let he = gethostbyname(host.as_ptr());
-    if he.is_null() {
-        return ([0; 4], [0; 4]);
-    }
     let mut lan = [0u8; 4];
+    let mut fallback_lan = [0u8; 4];
     let mut vpn = [0u8; 4];
-    let mut list = (*he).h_addr_list;
-    while !list.is_null() && !(*list).is_null() {
-        let p = *list;
-        let ip = [*p, *p.add(1), *p.add(2), *p.add(3)];
-        if ip[0] != 127 && ip != [0; 4] {
-            if is_vpn_overlay_ip(ip) && vpn == [0; 4] {
-                vpn = ip;
-            } else if is_private_lan_ip(ip) && lan == [0; 4] {
-                lan = ip;
+
+    // Query the Windows kernel default-route interface without transmitting any packet.
+    // UDP connect() only performs a local routing-table lookup and ignores Hyper-V/WSL vSwitches.
+    let rs = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if rs != INVALID_SOCKET {
+        let probe = make_sockaddr([192, 0, 2, 1], 9);
+        if connect(rs, &probe, mem::size_of::<SOCKADDR_IN>() as i32) == 0 {
+            let mut local = SOCKADDR_IN::default();
+            let mut len = mem::size_of::<SOCKADDR_IN>() as i32;
+            if getsockname(rs, &mut local, &mut len) == 0
+                && local.sin_addr[0] != 127
+                && local.sin_addr != [0; 4]
+            {
+                if is_vpn_overlay_ip(local.sin_addr) {
+                    vpn = local.sin_addr;
+                } else if is_private_lan_ip(local.sin_addr) {
+                    lan = local.sin_addr;
+                }
             }
         }
-        list = list.add(1);
+        closesocket(rs);
+    }
+
+    let mut host = [0u8; 128];
+    if gethostname(host.as_mut_ptr(), host.len() as i32) == 0 {
+        let he = gethostbyname(host.as_ptr());
+        if !he.is_null() {
+            let mut list = (*he).h_addr_list;
+            while !list.is_null() && !(*list).is_null() {
+                let p = *list;
+                let ip = [*p, *p.add(1), *p.add(2), *p.add(3)];
+                if ip[0] != 127 && ip != [0; 4] {
+                    if is_vpn_overlay_ip(ip) && vpn == [0; 4] {
+                        vpn = ip;
+                    } else if is_private_lan_ip(ip) && lan == [0; 4] {
+                        if is_preferred_lan_ip(ip) {
+                            lan = ip;
+                        } else if fallback_lan == [0; 4] {
+                            fallback_lan = ip;
+                        }
+                    }
+                }
+                list = list.add(1);
+            }
+        }
+    }
+    if lan == [0; 4] {
+        lan = fallback_lan;
     }
     (lan, vpn)
 }
 
 // --- Strictly Local-LAN UPnP IGD (Talks ONLY to your own private-IP router!) ---
 
-static mut UPNP_IO_BUF: [u8; 2048] = [0; 2048];
-static mut UPNP_REQ_BUF: [u8; 1024] = [0; 1024];
+static mut UPNP_IO_BUF: [u8; 16384] = [0; 16384];
+static mut UPNP_REQ_BUF: [u8; 2048] = [0; 2048];
+static mut UPNP_SSDP_BUF: [u8; 1024] = [0; 1024];
 
 fn find_bytes_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > hay.len() {
@@ -1533,6 +1624,239 @@ fn find_bytes_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+fn rfind_bytes_ci(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    let mut i = hay.len() - needle.len() + 1;
+    while i > 0 {
+        i -= 1;
+        let mut ok = true;
+        let mut j = 0;
+        while j < needle.len() {
+            let a = hay[i + j];
+            let b = needle[j];
+            let al = if a >= b'A' && a <= b'Z' { a + 32 } else { a };
+            let bl = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+            if al != bl {
+                ok = false;
+                break;
+            }
+            j += 1;
+        }
+        if ok {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn starts_with_ci(hay: &[u8], prefix: &[u8]) -> bool {
+    if prefix.len() > hay.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        let a = hay[i];
+        let b = prefix[i];
+        let al = if a >= b'A' && a <= b'Z' { a + 32 } else { a };
+        let bl = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+        if al != bl {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn trim_ws(mut s: &[u8]) -> &[u8] {
+    while !s.is_empty() && (s[0] == b' ' || s[0] == b'\t' || s[0] == b'\r' || s[0] == b'\n') {
+        s = &s[1..];
+    }
+    while !s.is_empty() {
+        let last = s[s.len() - 1];
+        if last == b' ' || last == b'\t' || last == b'\r' || last == b'\n' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+pub fn http_status_is_200(resp: &[u8]) -> bool {
+    let mut line_end = 0usize;
+    while line_end < resp.len() && resp[line_end] != b'\r' && resp[line_end] != b'\n' {
+        line_end += 1;
+    }
+    let line = &resp[..line_end];
+    if !starts_with_ci(line, b"http/1.") {
+        return false;
+    }
+    let mut i = 7usize;
+    while i < line.len() && line[i] != b' ' {
+        i += 1;
+    }
+    while i < line.len() && line[i] == b' ' {
+        i += 1;
+    }
+    i + 3 <= line.len()
+        && line[i] == b'2'
+        && line[i + 1] == b'0'
+        && line[i + 2] == b'0'
+        && (i + 3 == line.len() || line[i + 3] == b' ')
+}
+
+pub fn parse_ssdp_location(resp: &[u8]) -> Option<([u8; 4], u16, [u8; 128], usize)> {
+    let mut pos = 0usize;
+    while pos < resp.len() {
+        let start = pos;
+        while pos < resp.len() && resp[pos] != b'\n' {
+            pos += 1;
+        }
+        let line = trim_ws(&resp[start..pos]);
+        if pos < resp.len() {
+            pos += 1;
+        }
+        if !starts_with_ci(line, b"location:") {
+            continue;
+        }
+        let val = trim_ws(&line[9..]);
+        if !starts_with_ci(val, b"http://") {
+            continue;
+        }
+        let url = &val[7..];
+        let router_ip = parse_ipv4(url)?;
+        if !is_private_lan_ip(router_ip) {
+            return None;
+        }
+        let mut idx = 0usize;
+        while idx < url.len() && (url[idx] == b'.' || (url[idx] >= b'0' && url[idx] <= b'9')) {
+            idx += 1;
+        }
+        let mut router_port = 80u16;
+        if idx < url.len() && url[idx] == b':' {
+            idx += 1;
+            let mut p = 0u32;
+            while idx < url.len() && url[idx] >= b'0' && url[idx] <= b'9' {
+                p = p * 10 + (url[idx] - b'0') as u32;
+                idx += 1;
+            }
+            if p > 0 && p <= 65535 {
+                router_port = p as u16;
+            }
+        }
+        let path_raw = trim_ws(&url[idx..]);
+        let mut desc_path = [0u8; 128];
+        let desc_len = if path_raw.is_empty() {
+            desc_path[0] = b'/';
+            1
+        } else {
+            let n = path_raw.len().min(desc_path.len());
+            desc_path[..n].copy_from_slice(&path_raw[..n]);
+            n
+        };
+        return Some((router_ip, router_port, desc_path, desc_len));
+    }
+    None
+}
+
+pub fn parse_upnp_service(xml: &[u8]) -> Option<([u8; 128], usize, bool, u8)> {
+    let (svc_pos, is_ppp, ver) = if let Some(p) = find_bytes_ci(xml, b"wanipconnection:1") {
+        (p, false, 1u8)
+    } else if let Some(p) = find_bytes_ci(xml, b"wanpppconnection:1") {
+        (p, true, 1u8)
+    } else if let Some(p) = find_bytes_ci(xml, b"wanipconnection:2") {
+        (p, false, 2u8)
+    } else {
+        return None;
+    };
+
+    let blk_start = rfind_bytes_ci(&xml[..svc_pos], b"<service>").unwrap_or(svc_pos);
+    let blk_end = find_bytes_ci(&xml[svc_pos..], b"</service>")
+        .map(|off| svc_pos + off)
+        .unwrap_or(xml.len());
+    let blk = &xml[blk_start..blk_end];
+
+    let cu_start = find_bytes_ci(blk, b"<controlurl>")? + 12;
+    let cu_rest = &blk[cu_start..];
+    let cu_end = find_bytes_ci(cu_rest, b"</controlurl>")?;
+    let mut raw_url = trim_ws(&cu_rest[..cu_end]);
+    if raw_url.is_empty() {
+        return None;
+    }
+
+    // Handle absolute http://router:port/path controlURLs returned by some routers
+    if starts_with_ci(raw_url, b"http://") {
+        let after = &raw_url[7..];
+        let mut slash = 0usize;
+        while slash < after.len() && after[slash] != b'/' {
+            slash += 1;
+        }
+        raw_url = if slash < after.len() { &after[slash..] } else { b"/" };
+    }
+
+    let mut ctrl_path = [0u8; 128];
+    let ctrl_len = if raw_url[0] != b'/' {
+        ctrl_path[0] = b'/';
+        let copy_n = raw_url.len().min(ctrl_path.len() - 1);
+        ctrl_path[1..1 + copy_n].copy_from_slice(&raw_url[..copy_n]);
+        1 + copy_n
+    } else {
+        let copy_n = raw_url.len().min(ctrl_path.len());
+        ctrl_path[..copy_n].copy_from_slice(&raw_url[..copy_n]);
+        copy_n
+    };
+    Some((ctrl_path, ctrl_len, is_ppp, ver))
+}
+
+pub fn build_upnp_add_body(
+    svc: &[u8],
+    lan_ip: [u8; 4],
+    port: u16,
+    lease_secs: u32,
+    out: &mut [u8; 768],
+) -> usize {
+    let mut bp = 0usize;
+    push_bytes(
+        b"<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:AddPortMapping xmlns:u=\"",
+        out,
+        &mut bp,
+    );
+    push_bytes(svc, out, &mut bp);
+    push_bytes(b"\"><NewRemoteHost></NewRemoteHost><NewExternalPort>", out, &mut bp);
+    push_u64(port as u64, out, &mut bp);
+    push_bytes(b"</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>", out, &mut bp);
+    push_u64(port as u64, out, &mut bp);
+    push_bytes(b"</NewInternalPort><NewInternalClient>", out, &mut bp);
+    format_ipv4(lan_ip, out, &mut bp);
+    push_bytes(
+        b"</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>MongoDog</NewPortMappingDescription><NewLeaseDuration>",
+        out,
+        &mut bp,
+    );
+    push_u64(lease_secs as u64, out, &mut bp);
+    push_bytes(b"</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>", out, &mut bp);
+    bp
+}
+
+pub fn parse_upnp_ext_ip_response(resp: &[u8]) -> Option<[u8; 4]> {
+    if !http_status_is_200(resp) {
+        return None;
+    }
+    let tag = find_bytes_ci(resp, b"<newexternalipaddress>")? + 22;
+    parse_ipv4(&resp[tag..])
+}
+
+fn path_hash32(ip: [u8; 4], port: u16, path: &[u8]) -> u32 {
+    let mut h = 0x811C_9DC5u32 ^ u32::from_le_bytes(ip) ^ ((port as u32) << 7);
+    for &b in path {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
 unsafe fn local_http_exchange(ip: [u8; 4], port: u16, req: &[u8]) -> usize {
     // Safety invariant: NEVER open a TCP connection to any non-LAN IP!
     if !is_private_lan_ip(ip) {
@@ -1542,7 +1866,7 @@ unsafe fn local_http_exchange(ip: [u8; 4], port: u16, req: &[u8]) -> usize {
     if s == INVALID_SOCKET {
         return 0;
     }
-    let timeout_ms: u32 = 350;
+    let timeout_ms: u32 = 500;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout_ms as *const u32 as *const u8, 4);
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout_ms as *const u32 as *const u8, 4);
 
@@ -1573,128 +1897,129 @@ unsafe fn local_http_exchange(ip: [u8; 4], port: u16, req: &[u8]) -> usize {
     total
 }
 
-unsafe fn upnp_try_map(lan_ip: [u8; 4], port: u16) -> Option<(UpnpMapping, [u8; 4])> {
+unsafe fn upnp_try_map(lan_ip: [u8; 4], port: u16) -> UpnpResult {
+    let mut result = UpnpResult {
+        mapping: None,
+        ext_ip: [0; 4],
+        cgnat: false,
+    };
     if lan_ip == [0; 4] {
-        return None;
+        return result;
     }
     let s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if s == INVALID_SOCKET {
-        return None;
+        return result;
     }
-    let timeout_ms: u32 = 320;
+    // Bind and route SSDP multicast strictly on the primary LAN interface (avoids Hyper-V/WSL NICs)
+    let local_bind = make_sockaddr(lan_ip, 0);
+    let _ = bind(s, &local_bind, mem::size_of::<SOCKADDR_IN>() as i32);
+    let _ = setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, lan_ip.as_ptr(), 4);
+    let timeout_ms: u32 = 400;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout_ms as *const u32 as *const u8, 4);
 
-    let msearch = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
+    let msearch_v1 = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
+    let msearch_v2 = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:2\r\n\r\n";
     let mcast = make_sockaddr([239, 255, 255, 250], 1900);
-    sendto(s, msearch.as_ptr(), msearch.len() as i32, 0, &mcast, mem::size_of::<SOCKADDR_IN>() as i32);
+    sendto(s, msearch_v1.as_ptr(), msearch_v1.len() as i32, 0, &mcast, mem::size_of::<SOCKADDR_IN>() as i32);
+    sendto(s, msearch_v2.as_ptr(), msearch_v2.len() as i32, 0, &mcast, mem::size_of::<SOCKADDR_IN>() as i32);
 
-    let mut from = SOCKADDR_IN::default();
-    let mut from_len = mem::size_of::<SOCKADDR_IN>() as i32;
-    let n = recvfrom(s, UPNP_IO_BUF.as_mut_ptr(), UPNP_IO_BUF.len() as i32, 0, &mut from, &mut from_len);
+    let deadline = GetTickCount64().saturating_add(1_150);
+    let mut seen = [0u32; 8];
+    let mut seen_cnt = 0usize;
+    let mut tries = 0usize;
+
+    while tries < 12 && GetTickCount64() < deadline {
+        tries += 1;
+        let mut from = SOCKADDR_IN::default();
+        let mut from_len = mem::size_of::<SOCKADDR_IN>() as i32;
+        let n = recvfrom(
+            s,
+            UPNP_SSDP_BUF.as_mut_ptr(),
+            UPNP_SSDP_BUF.len() as i32,
+            0,
+            &mut from,
+            &mut from_len,
+        );
+        if n <= 0 {
+            break;
+        }
+
+        let Some((router_ip, router_port, desc_path, desc_len)) =
+            parse_ssdp_location(&UPNP_SSDP_BUF[..n as usize])
+        else {
+            continue;
+        };
+
+        let h = path_hash32(router_ip, router_port, &desc_path[..desc_len]);
+        let mut dup = false;
+        let mut i = 0;
+        while i < seen_cnt {
+            if seen[i] == h {
+                dup = true;
+                break;
+            }
+            i += 1;
+        }
+        if dup {
+            continue;
+        }
+        if seen_cnt < seen.len() {
+            seen[seen_cnt] = h;
+            seen_cnt += 1;
+        }
+
+        // Fetch router XML description to find WANIPConnection / WANPPPConnection controlURL
+        let mut rp = 0usize;
+        push_bytes(b"GET ", &mut UPNP_REQ_BUF, &mut rp);
+        push_bytes(&desc_path[..desc_len], &mut UPNP_REQ_BUF, &mut rp);
+        push_bytes(b" HTTP/1.1\r\nHost: ", &mut UPNP_REQ_BUF, &mut rp);
+        format_ipv4(router_ip, &mut UPNP_REQ_BUF, &mut rp);
+        push_bytes(b":", &mut UPNP_REQ_BUF, &mut rp);
+        push_u64(router_port as u64, &mut UPNP_REQ_BUF, &mut rp);
+        push_bytes(b"\r\nConnection: close\r\n\r\n", &mut UPNP_REQ_BUF, &mut rp);
+
+        let xml_len = local_http_exchange(router_ip, router_port, &UPNP_REQ_BUF[..rp]);
+        if xml_len == 0 {
+            continue;
+        }
+        let Some((ctrl_path, ctrl_len, is_ppp, service_ver)) =
+            parse_upnp_service(&UPNP_IO_BUF[..xml_len])
+        else {
+            continue;
+        };
+
+        let mut mapping = UpnpMapping::empty();
+        mapping.router_ip = router_ip;
+        mapping.router_port = router_port;
+        mapping.ctrl_path = ctrl_path;
+        mapping.ctrl_len = ctrl_len;
+        mapping.is_ppp = is_ppp;
+        mapping.service_ver = service_ver;
+        mapping.mapped_port = port;
+
+        // 1. Read external WAN IP directly from our own router (works even if UPnP mapping is disabled!)
+        if let Some(wan_ip) = upnp_soap_get_ext_ip(&mapping) {
+            if is_cgnat_ip(wan_ip) {
+                result.cgnat = true;
+            } else if wan_ip != [0; 4] && !is_private_lan_ip(wan_ip) {
+                result.ext_ip = wan_ip;
+            }
+        }
+
+        // 2. AddPortMapping (UDP port -> lan_ip:port); tries 3600s lease first, then 0s (permanent) fallback
+        if upnp_soap_add(&mapping, lan_ip, port) {
+            mapping.active = true;
+            result.mapping = Some(mapping);
+            break;
+        }
+    }
+
     closesocket(s);
-    if n <= 0 {
-        return None;
-    }
-
-    let resp = &UPNP_IO_BUF[..n as usize];
-    let loc_pos = find_bytes_ci(resp, b"location:")?;
-    let rest = &resp[loc_pos + 9..];
-    let http_pos = find_bytes_ci(rest, b"http://")?;
-    let url = &rest[http_pos + 7..];
-
-    // Parse router IP, port, and XML description path
-    let router_ip = parse_ipv4(url)?;
-    if !is_private_lan_ip(router_ip) {
-        return None;
-    }
-    let mut idx = 0;
-    while idx < url.len() && (url[idx] == b'.' || (url[idx] >= b'0' && url[idx] <= b'9')) {
-        idx += 1;
-    }
-    let mut router_port = 80u16;
-    if idx < url.len() && url[idx] == b':' {
-        idx += 1;
-        let mut p = 0u32;
-        while idx < url.len() && url[idx] >= b'0' && url[idx] <= b'9' {
-            p = p * 10 + (url[idx] - b'0') as u32;
-            idx += 1;
-        }
-        if p > 0 && p <= 65535 {
-            router_port = p as u16;
-        }
-    }
-    let path_start = idx;
-    while idx < url.len() && url[idx] != b'\r' && url[idx] != b'\n' && url[idx] != b' ' {
-        idx += 1;
-    }
-    let mut desc_path = [0u8; 128];
-    let desc_len = (idx - path_start).min(desc_path.len());
-    if desc_len == 0 {
-        desc_path[0] = b'/';
-    } else {
-        desc_path[..desc_len].copy_from_slice(&url[path_start..path_start + desc_len]);
-    }
-    let desc_len = desc_len.max(1);
-
-    // Fetch router XML description to find WANIPConnection / WANPPPConnection controlURL
-    let mut rp = 0usize;
-    push_bytes(b"GET ", &mut UPNP_REQ_BUF, &mut rp);
-    push_bytes(&desc_path[..desc_len], &mut UPNP_REQ_BUF, &mut rp);
-    push_bytes(b" HTTP/1.1\r\nHost: ", &mut UPNP_REQ_BUF, &mut rp);
-    format_ipv4(router_ip, &mut UPNP_REQ_BUF, &mut rp);
-    push_bytes(b"\r\nConnection: close\r\n\r\n", &mut UPNP_REQ_BUF, &mut rp);
-
-    let xml_len = local_http_exchange(router_ip, router_port, &UPNP_REQ_BUF[..rp]);
-    if xml_len == 0 {
-        return None;
-    }
-    let xml = &UPNP_IO_BUF[..xml_len];
-    let (svc_pos, is_ppp) = if let Some(p) = find_bytes_ci(xml, b"wanipconnection:1") {
-        (p, false)
-    } else if let Some(p) = find_bytes_ci(xml, b"wanpppconnection:1") {
-        (p, true)
-    } else {
-        return None;
-    };
-    let after_svc = &xml[svc_pos..];
-    let cu_start = find_bytes_ci(after_svc, b"<controlurl>")? + 12;
-    let cu_rest = &after_svc[cu_start..];
-    let cu_end = find_bytes_ci(cu_rest, b"</controlurl>")?;
-
-    let mut mapping = UpnpMapping::empty();
-    mapping.router_ip = router_ip;
-    mapping.router_port = router_port;
-    mapping.is_ppp = is_ppp;
-    mapping.mapped_port = port;
-    if cu_end > 0 && cu_rest[0] != b'/' {
-        mapping.ctrl_path[0] = b'/';
-        let copy_n = cu_end.min(mapping.ctrl_path.len() - 1);
-        mapping.ctrl_path[1..1 + copy_n].copy_from_slice(&cu_rest[..copy_n]);
-        mapping.ctrl_len = 1 + copy_n;
-    } else {
-        let copy_n = cu_end.min(mapping.ctrl_path.len());
-        mapping.ctrl_path[..copy_n].copy_from_slice(&cu_rest[..copy_n]);
-        mapping.ctrl_len = copy_n;
-    }
-
-    // 1. AddPortMapping (UDP port -> lan_ip:port)
-    let ok = upnp_soap_add(&mapping, lan_ip, port);
-    if !ok {
-        return None;
-    }
-    mapping.active = true;
-
-    // 2. GetExternalIPAddress directly from our own router!
-    let ext_ip = upnp_soap_get_ext_ip(&mapping).unwrap_or([0; 4]);
-    Some((mapping, ext_ip))
+    result
 }
 
 unsafe fn send_upnp_soap(m: &UpnpMapping, action: &[u8], body: &[u8]) -> usize {
-    let svc: &[u8] = if m.is_ppp {
-        b"urn:schemas-upnp-org:service:WANPPPConnection:1"
-    } else {
-        b"urn:schemas-upnp-org:service:WANIPConnection:1"
-    };
+    let svc = m.service_urn();
     let mut rp = 0usize;
     push_bytes(b"POST ", &mut UPNP_REQ_BUF, &mut rp);
     push_bytes(&m.ctrl_path[..m.ctrl_len], &mut UPNP_REQ_BUF, &mut rp);
@@ -1702,7 +2027,7 @@ unsafe fn send_upnp_soap(m: &UpnpMapping, action: &[u8], body: &[u8]) -> usize {
     format_ipv4(m.router_ip, &mut UPNP_REQ_BUF, &mut rp);
     push_bytes(b":", &mut UPNP_REQ_BUF, &mut rp);
     push_u64(m.router_port as u64, &mut UPNP_REQ_BUF, &mut rp);
-    push_bytes(b"\r\nContent-Type: text/xml\r\nSOAPAction: \"", &mut UPNP_REQ_BUF, &mut rp);
+    push_bytes(b"\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"", &mut UPNP_REQ_BUF, &mut rp);
     push_bytes(svc, &mut UPNP_REQ_BUF, &mut rp);
     push_bytes(b"#", &mut UPNP_REQ_BUF, &mut rp);
     push_bytes(action, &mut UPNP_REQ_BUF, &mut rp);
@@ -1715,44 +2040,28 @@ unsafe fn send_upnp_soap(m: &UpnpMapping, action: &[u8], body: &[u8]) -> usize {
 }
 
 unsafe fn upnp_soap_add(m: &UpnpMapping, lan_ip: [u8; 4], port: u16) -> bool {
-    let svc: &[u8] = if m.is_ppp {
-        b"urn:schemas-upnp-org:service:WANPPPConnection:1"
-    } else {
-        b"urn:schemas-upnp-org:service:WANIPConnection:1"
-    };
-    let mut body = [0u8; 560];
-    let mut bp = 0usize;
-    push_bytes(
-        b"<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:AddPortMapping xmlns:u=\"",
-        &mut body,
-        &mut bp,
-    );
-    push_bytes(svc, &mut body, &mut bp);
-    push_bytes(b"\"><NewRemoteHost></NewRemoteHost><NewExternalPort>", &mut body, &mut bp);
-    push_u64(port as u64, &mut body, &mut bp);
-    push_bytes(b"</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>", &mut body, &mut bp);
-    push_u64(port as u64, &mut body, &mut bp);
-    push_bytes(b"</NewInternalPort><NewInternalClient>", &mut body, &mut bp);
-    format_ipv4(lan_ip, &mut body, &mut bp);
-    push_bytes(
-        b"</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>MongoDog</NewPortMappingDescription><NewLeaseDuration>3600</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>",
-        &mut body,
-        &mut bp,
-    );
+    let svc = m.service_urn();
+    let mut body = [0u8; 768];
+    let bp = build_upnp_add_body(svc, lan_ip, port, 3600, &mut body);
     let n = send_upnp_soap(m, b"AddPortMapping", &body[..bp]);
-    n > 0 && find_bytes_ci(&UPNP_IO_BUF[..n], b"200 ok").is_some()
+    if n > 0 && http_status_is_200(&UPNP_IO_BUF[..n]) {
+        return true;
+    }
+    // Fallback for strict IGDv1 routers that only allow permanent lease duration (0)
+    if m.service_ver == 1 {
+        let bp0 = build_upnp_add_body(svc, lan_ip, port, 0, &mut body);
+        let n0 = send_upnp_soap(m, b"AddPortMapping", &body[..bp0]);
+        return n0 > 0 && http_status_is_200(&UPNP_IO_BUF[..n0]);
+    }
+    false
 }
 
 unsafe fn upnp_soap_get_ext_ip(m: &UpnpMapping) -> Option<[u8; 4]> {
-    let svc: &[u8] = if m.is_ppp {
-        b"urn:schemas-upnp-org:service:WANPPPConnection:1"
-    } else {
-        b"urn:schemas-upnp-org:service:WANIPConnection:1"
-    };
-    let mut body = [0u8; 320];
+    let svc = m.service_urn();
+    let mut body = [0u8; 384];
     let mut bp = 0usize;
     push_bytes(
-        b"<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:GetExternalIPAddress xmlns:u=\"",
+        b"<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:GetExternalIPAddress xmlns:u=\"",
         &mut body,
         &mut bp,
     );
@@ -1763,21 +2072,15 @@ unsafe fn upnp_soap_get_ext_ip(m: &UpnpMapping) -> Option<[u8; 4]> {
     if n == 0 {
         return None;
     }
-    let resp = &UPNP_IO_BUF[..n];
-    let tag = find_bytes_ci(resp, b"<newexternalipaddress>")? + 22;
-    parse_ipv4(&resp[tag..])
+    parse_upnp_ext_ip_response(&UPNP_IO_BUF[..n])
 }
 
 unsafe fn upnp_delete_mapping(m: &UpnpMapping) {
-    let svc: &[u8] = if m.is_ppp {
-        b"urn:schemas-upnp-org:service:WANPPPConnection:1"
-    } else {
-        b"urn:schemas-upnp-org:service:WANIPConnection:1"
-    };
-    let mut body = [0u8; 420];
+    let svc = m.service_urn();
+    let mut body = [0u8; 512];
     let mut bp = 0usize;
     push_bytes(
-        b"<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:DeletePortMapping xmlns:u=\"",
+        b"<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:DeletePortMapping xmlns:u=\"",
         &mut body,
         &mut bp,
     );

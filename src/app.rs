@@ -864,6 +864,7 @@ impl App {
                     self.hwnd,
                     self.state.mp_port,
                     self.state.host_ip,
+                    false,
                     now,
                     self.rng_counter,
                 );
@@ -880,6 +881,7 @@ impl App {
                         self.hwnd,
                         self.state.mp_port,
                         ip,
+                        true,
                         now,
                         self.rng_counter,
                     );

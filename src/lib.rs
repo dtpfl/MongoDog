@@ -363,4 +363,122 @@ mod tests {
             CloseHandle(m1);
         }
     }
+
+    #[test]
+    fn upnp_soap_add_body_is_complete_and_not_truncated() {
+        let mut body = [0u8; 768];
+        for svc in [
+            b"urn:schemas-upnp-org:service:WANIPConnection:1".as_slice(),
+            b"urn:schemas-upnp-org:service:WANPPPConnection:1".as_slice(),
+            b"urn:schemas-upnp-org:service:WANIPConnection:2".as_slice(),
+        ] {
+            for lease in [3600u32, 0u32] {
+                let len = build_upnp_add_body(svc, [255, 255, 255, 255], 65535, lease, &mut body);
+                assert!(len < body.len(), "SOAP body must fit with headroom (len={len})");
+                let xml = core::str::from_utf8(&body[..len]).unwrap();
+                assert!(xml.starts_with("<?xml version=\"1.0\"?>"));
+                assert!(xml.ends_with("</u:AddPortMapping></s:Body></s:Envelope>"), "truncated XML: {xml}");
+                assert!(xml.contains("<NewInternalClient>255.255.255.255</NewInternalClient>"));
+                assert!(xml.contains("<NewExternalPort>65535</NewExternalPort>"));
+                assert!(xml.contains(&format!("<NewLeaseDuration>{lease}</NewLeaseDuration>")));
+            }
+        }
+    }
+
+    #[test]
+    fn upnp_parsers_handle_large_fritzbox_xml_igd2_and_ssdp_location() {
+        let ssdp = b"HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: http://192.168.178.1:49000/igddesc.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
+        let (ip, port, path, plen) = parse_ssdp_location(ssdp).expect("valid FRITZ!Box SSDP");
+        assert_eq!(ip, [192, 168, 178, 1]);
+        assert_eq!(port, 49000);
+        assert_eq!(&path[..plen], b"/igddesc.xml");
+
+        // Must reject non-LAN IPs in LOCATION (strict zero-external-server invariant)
+        let ext_ssdp = b"HTTP/1.1 200 OK\r\nLOCATION: http://8.8.8.8:80/desc.xml\r\n\r\n";
+        assert!(parse_ssdp_location(ext_ssdp).is_none());
+
+        // Realistic > 4 KB FRITZ!Box igddesc.xml (previously truncated at 2048 bytes!)
+        let mut big_xml = Vec::new();
+        big_xml.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n<root><device>");
+        for _ in 0..80 {
+            big_xml.extend_from_slice(b"<icon><mimetype>image/png</mimetype><width>48</width><height>48</height></icon>");
+        }
+        big_xml.extend_from_slice(
+            b"<service><serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType><controlURL>/igdupnp/control/WANCommonIFC1</controlURL></service>"
+        );
+        big_xml.extend_from_slice(
+            b"<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/igdupnp/control/WANIPConn1</controlURL></service></device></root>"
+        );
+        assert!(big_xml.len() > 4096);
+        let (ctrl, clen, is_ppp, ver) = parse_upnp_service(&big_xml).expect("parse >4KB XML");
+        assert_eq!(&ctrl[..clen], b"/igdupnp/control/WANIPConn1");
+        assert!(!is_ppp);
+        assert_eq!(ver, 1);
+
+        // IGDv2 + controlURL appearing before serviceType + absolute http:// controlURL
+        let igd2 = b"<service><controlURL>http://192.168.178.1:49000/igd2upnp/control/WANIPConn1</controlURL><serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType></service>";
+        let (ctrl2, clen2, is_ppp2, ver2) = parse_upnp_service(igd2).expect("parse IGDv2");
+        assert_eq!(&ctrl2[..clen2], b"/igd2upnp/control/WANIPConn1");
+        assert!(!is_ppp2);
+        assert_eq!(ver2, 2);
+
+        // HTTP status & GetExternalIPAddress parsing
+        assert!(http_status_is_200(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+        assert!(http_status_is_200(b"HTTP/1.0 200\r\n\r\n"));
+        assert!(!http_status_is_200(b"HTTP/1.1 500 Internal Server Error\r\n\r\n200 OK"));
+        let ext_resp = b"HTTP/1.1 200 OK\r\n\r\n<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>84.152.91.14</NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>";
+        assert_eq!(parse_upnp_ext_ip_response(ext_resp), Some([84, 152, 91, 14]));
+    }
+
+    #[test]
+    fn udp_connreset_disable_and_stray_packet_resilience() {
+        use crate::win32::{AF_INET, FIONBIO, IPPROTO_UDP, SOCK_DGRAM, SOCKADDR_IN, WSADATA, WSAStartup, bind, closesocket, getsockname, ioctlsocket, sendto, socket};
+        unsafe {
+            let mut wsa = WSADATA { raw: [0; 408] };
+            assert_eq!(WSAStartup(0x0202, &mut wsa), 0);
+
+            let hs = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            let gs = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            assert!(disable_udp_connreset(hs));
+            assert!(disable_udp_connreset(gs));
+
+            let mut haddr = SOCKADDR_IN { sin_family: AF_INET as u16, sin_port: 0, sin_addr: [127, 0, 0, 1], sin_zero: [0; 8] };
+            let mut gaddr = SOCKADDR_IN { sin_family: AF_INET as u16, sin_port: 0, sin_addr: [127, 0, 0, 1], sin_zero: [0; 8] };
+            assert_eq!(bind(hs, &haddr, core::mem::size_of::<SOCKADDR_IN>() as i32), 0);
+            assert_eq!(bind(gs, &gaddr, core::mem::size_of::<SOCKADDR_IN>() as i32), 0);
+            let mut len = core::mem::size_of::<SOCKADDR_IN>() as i32;
+            getsockname(hs, &mut haddr, &mut len);
+            getsockname(gs, &mut gaddr, &mut len);
+            let mut nb = 1u32;
+            ioctlsocket(hs, FIONBIO, &mut nb);
+            ioctlsocket(gs, FIONBIO, &mut nb);
+
+            let key = [9, 8, 7, 6, 5, 4];
+            let mut guest = NetSession::new();
+            guest.wsa_ready = true;
+            guest.sock = gs;
+            guest.mode = NetMode::Joining;
+            guest.key = key;
+
+            // Send a stray 10-byte garbage UDP datagram BEFORE a real 56-byte PKT_WELCOME
+            let junk = b"STRAY12345";
+            sendto(hs, junk.as_ptr(), junk.len() as i32, 0, &gaddr, core::mem::size_of::<SOCKADDR_IN>() as i32);
+
+            let mut welcome = [0u8; PKT_LEN];
+            let mut payload = [0u8; 44];
+            payload[16..20].copy_from_slice(b"HOST");
+            build_wire_packet(&mut welcome, 2, 1, 1, &key, &payload);
+            sendto(hs, welcome.as_ptr(), PKT_LEN as i32, 0, &gaddr, core::mem::size_of::<SOCKADDR_IN>() as i32);
+
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let st = State::default();
+            let anim = InputAnim::new();
+            assert!(guest.poll_incoming(st.cat, &st.player_name, 0, &anim, 1000));
+            assert_eq!(guest.mode, NetMode::Joined);
+            assert_eq!(guest.peers[0].name_slice(), b"HOST");
+
+            closesocket(hs);
+            closesocket(gs);
+        }
+    }
 }
