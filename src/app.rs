@@ -859,14 +859,12 @@ impl App {
                 self.randomize_cat();
             }
             CMD_MP_CREATE => {
-                self.rng_counter = self.rng_counter.wrapping_add(1);
                 self.net.create_lobby(
                     self.hwnd,
                     self.state.mp_port,
                     self.state.host_ip,
                     false,
                     now,
-                    self.rng_counter,
                 );
                 self.present();
             }
@@ -876,14 +874,12 @@ impl App {
                 if let Some(ip) = parse_ipv4(&clip[..len]) {
                     self.state.host_ip = ip;
                     self.state.save();
-                    self.rng_counter = self.rng_counter.wrapping_add(1);
                     self.net.create_lobby(
                         self.hwnd,
                         self.state.mp_port,
                         ip,
                         true,
                         now,
-                        self.rng_counter,
                     );
                 } else {
                     self.net.set_status(b"NO IPV4 IN CLIPBOARD", now, 3500);

@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod cat;
+pub mod crypto;
 pub mod font;
 pub mod input;
 pub mod math;
@@ -108,9 +109,12 @@ mod tests {
             ext_ip: [84, 152, 91, 14],
             port: 42771,
             local_ip: [192, 168, 178, 42],
-            key: [0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x99],
+            key: [
+                0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x99, 0x10, 0x20,
+                0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0,
+            ],
         };
-        let mut buf = [0u8; 44];
+        let mut buf = [0u8; 64];
         let n = encode_lobby_code(orig, &mut buf);
         assert!(buf.starts_with(b"MDOG-"));
         assert_eq!(decode_lobby_code(&buf[..n]), Some(orig));
@@ -129,36 +133,115 @@ mod tests {
     }
 
     #[test]
-    fn live_loopback_udp_lobby_syncs_slaps_and_cat_changes() {
-        use crate::win32::{AF_INET, FIONBIO, IPPROTO_UDP, SOCK_DGRAM, SOCKADDR_IN, WSADATA, WSAStartup, bind, closesocket, getsockname, ioctlsocket, socket};
+    fn rfc8439_chacha20_poly1305_and_hmac_sha256_vectors() {
+        use crate::crypto::{aead_open, aead_seal, hmac_sha256, sha256};
+
+        // FIPS 180-4 SHA-256("abc")
+        assert_eq!(
+            sha256(b"abc"),
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+                0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+                0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+                0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+            ]
+        );
+
+        // RFC 4231 Test Case 2 HMAC-SHA256
+        assert_eq!(
+            hmac_sha256(b"Jefe", &[b"what do ya want ", b"for nothing?"]),
+            [
+                0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e,
+                0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
+                0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83,
+                0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43,
+            ]
+        );
+
+        // RFC 8439 Section 2.8.2 ChaCha20-Poly1305 AEAD test vector
+        let key: [u8; 32] = [
+            0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+            0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
+            0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+            0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f,
+        ];
+        let nonce: [u8; 12] = [
+            0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        ];
+        let aad: [u8; 12] = [
+            0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7,
+        ];
+        let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let expected_ct: [u8; 114] = [
+            0xd3, 0x1a, 0x8d, 0x34, 0x64, 0x8e, 0x60, 0xdb, 0x7b, 0x86, 0xaf, 0xbc, 0x53, 0xef, 0x7e, 0xc2,
+            0xa4, 0xad, 0xed, 0x51, 0x29, 0x6e, 0x08, 0xfe, 0xa9, 0xe2, 0xb5, 0xa7, 0x36, 0xee, 0x62, 0xd6,
+            0x3d, 0xbe, 0xa4, 0x5e, 0x8c, 0xa9, 0x67, 0x12, 0x82, 0xfa, 0xfb, 0x69, 0xda, 0x92, 0x72, 0x8b,
+            0x1a, 0x71, 0xde, 0x0a, 0x9e, 0x06, 0x0b, 0x29, 0x05, 0xd6, 0xa5, 0xb6, 0x7e, 0xcd, 0x3b, 0x36,
+            0x92, 0xdd, 0xbd, 0x7f, 0x2d, 0x77, 0x8b, 0x8c, 0x98, 0x03, 0xae, 0xe3, 0x28, 0x09, 0x1b, 0x58,
+            0xfa, 0xb3, 0x24, 0xe4, 0xfa, 0xd6, 0x75, 0x94, 0x55, 0x85, 0x80, 0x8b, 0x48, 0x31, 0xd7, 0xbc,
+            0x3f, 0xf4, 0xde, 0xf0, 0x8e, 0x4b, 0x7a, 0x9d, 0xe5, 0x76, 0xd2, 0x65, 0x86, 0xce, 0xc6, 0x4b,
+            0x61, 0x16,
+        ];
+        let expected_tag: [u8; 16] = [
+            0x1a, 0xe1, 0x0b, 0x59, 0x4f, 0x09, 0xe2, 0x6a, 0x7e, 0x90, 0x2e, 0xcb, 0xd0, 0x60, 0x06, 0x91,
+        ];
+
+        let mut ct = [0u8; 114];
+        let tag = aead_seal(&key, &nonce, &aad, pt, &mut ct);
+        assert_eq!(ct, expected_ct);
+        assert_eq!(tag, expected_tag);
+
+        let mut dec = [0u8; 114];
+        assert!(aead_open(&key, &nonce, &aad, &ct, &tag, &mut dec));
+        assert_eq!(&dec, pt);
+
+        // Tampered AAD or tag must fail authentication
+        let mut bad_aad = aad;
+        bad_aad[0] ^= 1;
+        assert!(!aead_open(&key, &nonce, &bad_aad, &ct, &tag, &mut dec));
+    }
+
+    #[test]
+    fn live_loopback_udp_lobby_syncs_slaps_and_blocks_replay_and_spoofing() {
+        use crate::win32::{AF_INET, FIONBIO, IPPROTO_UDP, SOCK_DGRAM, SOCKADDR_IN, WSADATA, WSAStartup, bind, closesocket, getsockname, ioctlsocket, sendto, socket};
         unsafe {
             let mut wsa = WSADATA { raw: [0; 408] };
             assert_eq!(WSAStartup(0x0202, &mut wsa), 0);
 
             let hs = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
             let gs = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            let rogue = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
             let mut haddr = SOCKADDR_IN { sin_family: AF_INET as u16, sin_port: 0, sin_addr: [127, 0, 0, 1], sin_zero: [0; 8] };
-            let gaddr = SOCKADDR_IN { sin_family: AF_INET as u16, sin_port: 0, sin_addr: [127, 0, 0, 1], sin_zero: [0; 8] };
+            let mut gaddr = SOCKADDR_IN { sin_family: AF_INET as u16, sin_port: 0, sin_addr: [127, 0, 0, 1], sin_zero: [0; 8] };
+            let raddr = SOCKADDR_IN { sin_family: AF_INET as u16, sin_port: 0, sin_addr: [127, 0, 0, 1], sin_zero: [0; 8] };
             assert_eq!(bind(hs, &haddr, core::mem::size_of::<SOCKADDR_IN>() as i32), 0);
             assert_eq!(bind(gs, &gaddr, core::mem::size_of::<SOCKADDR_IN>() as i32), 0);
-            let mut hlen = core::mem::size_of::<SOCKADDR_IN>() as i32;
-            getsockname(hs, &mut haddr, &mut hlen);
+            assert_eq!(bind(rogue, &raddr, core::mem::size_of::<SOCKADDR_IN>() as i32), 0);
+            let mut len = core::mem::size_of::<SOCKADDR_IN>() as i32;
+            getsockname(hs, &mut haddr, &mut len);
+            getsockname(gs, &mut gaddr, &mut len);
             let mut nb = 1u32;
             ioctlsocket(hs, FIONBIO, &mut nb);
             ioctlsocket(gs, FIONBIO, &mut nb);
 
-            let key = [1, 2, 3, 4, 5, 6];
+            let key = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+            let hs_key = derive_handshake_key(&key);
+
             let mut host = NetSession::new();
             host.wsa_ready = true;
             host.sock = hs;
             host.mode = NetMode::Hosting;
             host.key = key;
+            host.handshake_key = hs_key;
 
             let mut guest = NetSession::new();
             guest.wsa_ready = true;
             guest.sock = gs;
             guest.mode = NetMode::Joining;
             guest.key = key;
+            guest.handshake_key = hs_key;
+            guest.join_nonce = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+            guest.tx_salt = [0x55; 8];
             guest.host_local_addr = haddr;
 
             let mut host_st = State::default();
@@ -171,22 +254,62 @@ mod tests {
             guest_st.cat.apply_preset(1); // Doge Shiba (Sprout hat, Shiba breed)
             let mut guest_anim = InputAnim::new();
 
-            // 1. Guest sends JOIN -> Host receives & sends WELCOME -> Guest receives WELCOME
+            // 0. Capture-replay defense (CWE-294): rogue sending PKT_JOIN never allocates a peer slot!
+            let mut fake_join = [0u8; PKT_LEN];
+            build_wire_packet(&mut fake_join, PKT_JOIN, 0, 1, &[1; 8], &hs_key, &[0x99; 44]);
+            sendto(rogue, fake_join.as_ptr(), PKT_LEN as i32, 0, &haddr, core::mem::size_of::<SOCKADDR_IN>() as i32);
+            // Rogue sending forged PKT_STATE from unknown port must also be ignored
+            let mut fake_state = [0u8; PKT_LEN];
+            build_wire_packet(&mut fake_state, PKT_STATE, 1, 1, &[2; 8], &hs_key, &[0x77; 44]);
+            sendto(rogue, fake_state.as_ptr(), PKT_LEN as i32, 0, &haddr, core::mem::size_of::<SOCKADDR_IN>() as i32);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            assert!(!host.poll_incoming(host_st.cat, &host_st.player_name, 99, &host_anim, 990));
+            assert_eq!(host.total_cats(), 1, "unverified JOIN/STATE must never allocate peer slots");
+
+            // 1. Challenge-Response Handshake:
+            //    a) Guest sends PKT_JOIN -> Host replies PKT_CHALLENGE (still 1 cat on host)
             guest.send_local_state(guest_st.cat, &guest_st.player_name, 50, &guest_anim, 1000, true);
             std::thread::sleep(std::time::Duration::from_millis(15));
-            assert!(host.poll_incoming(host_st.cat, &host_st.player_name, 99, &host_anim, 1015));
-            assert_eq!(host.total_cats(), 2);
-            assert_eq!(host.peers[0].name_slice(), b"GUEST");
-            assert_eq!(host.peers[0].cat.breed(), BREED_SHIBA);
-            assert_eq!(host.peers[0].cat.hat, 4); // Sprout from Doge Shiba
+            assert!(!host.poll_incoming(host_st.cat, &host_st.player_name, 99, &host_anim, 1015));
+            assert_eq!(host.total_cats(), 1);
 
+            //    b) Guest receives PKT_CHALLENGE -> Guest sends PKT_JOIN_ACK
             std::thread::sleep(std::time::Duration::from_millis(15));
-            assert!(guest.poll_incoming(guest_st.cat, &guest_st.player_name, 50, &guest_anim, 1030));
+            assert!(!guest.poll_incoming(guest_st.cat, &guest_st.player_name, 50, &guest_anim, 1030));
+            assert_eq!(guest.join_stage, 1);
+
+            //    c) Host receives PKT_JOIN_ACK -> Host allocates slot + per-peer keys & sends PKT_WELCOME
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            assert!(host.poll_incoming(host_st.cat, &host_st.player_name, 99, &host_anim, 1045));
+            assert_eq!(host.total_cats(), 2);
+
+            //    d) Guest receives PKT_WELCOME -> Joined & immediately pushes initial PKT_STATE
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            assert!(guest.poll_incoming(guest_st.cat, &guest_st.player_name, 50, &guest_anim, 1060));
             assert_eq!(guest.mode, NetMode::Joined);
             assert_eq!(guest.total_cats(), 2);
             assert_eq!(guest.peers[0].name_slice(), b"HOST");
 
-            // 2. Guest changes breed to Pug, hat to Crown (2), and slaps a key!
+            //    e) Host receives Guest's initial PKT_STATE
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            assert!(host.poll_incoming(host_st.cat, &host_st.player_name, 99, &host_anim, 1075));
+            assert_eq!(host.peers[0].name_slice(), b"GUEST");
+            assert_eq!(host.peers[0].cat.breed(), BREED_SHIBA);
+            assert_eq!(host.peers[0].cat.hat, 4); // Sprout from Doge Shiba
+
+            // 2. Origin validation defense (CWE-346): rogue peer cannot hijack or kick joined guest!
+            let mut fake_leave = [0u8; PKT_LEN];
+            build_wire_packet(&mut fake_leave, PKT_LEAVE, 0, 999, &[3; 8], &guest.host_rx_key, &[0; 44]);
+            sendto(rogue, fake_leave.as_ptr(), PKT_LEN as i32, 0, &gaddr, core::mem::size_of::<SOCKADDR_IN>() as i32);
+            let mut fake_welcome = [0u8; PKT_LEN];
+            build_wire_packet(&mut fake_welcome, PKT_WELCOME, 2, 1000, &[4; 8], &guest.host_rx_key, &[0; 44]);
+            sendto(rogue, fake_welcome.as_ptr(), PKT_LEN as i32, 0, &gaddr, core::mem::size_of::<SOCKADDR_IN>() as i32);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            assert!(!guest.poll_incoming(guest_st.cat, &guest_st.player_name, 50, &guest_anim, 1090));
+            assert_eq!(guest.mode, NetMode::Joined, "rogue LEAVE/WELCOME must be rejected");
+            assert_eq!(guest.host_locked_addr.sin_port, haddr.sin_port);
+
+            // 3. Guest changes breed to Pug, hat to Crown (2), and slaps a key!
             guest_st.cat.set_breed(BREED_PUG);
             guest_st.cat.hat = 2;
             guest_anim.on_key_down(b'A' as u32, &mut guest_st, 1100);
@@ -200,42 +323,48 @@ mod tests {
 
             closesocket(hs);
             closesocket(gs);
+            closesocket(rogue);
         }
     }
 
     #[test]
     fn wire_packet_encrypts_and_rejects_tampering() {
-        let key = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
-        let wrong_key = [0x11, 0x22, 0x33, 0x44, 0x55, 0x67];
+        let key = [0x11u8; 32];
+        let wrong_key = [0x12u8; 32];
+        let nonce_hi = [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18];
         let mut payload = [0u8; 44];
         for (i, b) in payload.iter_mut().enumerate() {
             *b = (i as u8).wrapping_mul(7).wrapping_add(3);
         }
         let mut pkt = [0u8; PKT_LEN];
-        build_wire_packet(&mut pkt, 3, 2, 12345, &key, &payload);
+        build_wire_packet(&mut pkt, PKT_STATE, 2, 12345, &nonce_hi, &key, &payload);
 
         // Ciphertext must differ from plaintext
-        assert_ne!(&pkt[8..52], &payload[..]);
+        assert_ne!(&pkt[16..60], &payload[..]);
         // Valid key decrypts exact payload + seq
-        assert_eq!(parse_wire_packet(&pkt, &key), Some((3, 2, 12345, payload)));
+        assert_eq!(parse_wire_packet(&pkt, &key), Some((PKT_STATE, 2, 12345, payload)));
         // Wrong key is rejected
         assert_eq!(parse_wire_packet(&pkt, &wrong_key), None);
-        // Single flipped bit is rejected by MAC
-        pkt[20] ^= 0x01;
-        assert_eq!(parse_wire_packet(&pkt, &key), None);
+        // Single flipped bit in ciphertext is rejected by Poly1305
+        let mut bad_ct = pkt;
+        bad_ct[20] ^= 0x01;
+        assert_eq!(parse_wire_packet(&bad_ct, &key), None);
+        // Single flipped bit in AAD header is rejected by Poly1305
+        let mut bad_hdr = pkt;
+        bad_hdr[3] ^= 0x01;
+        assert_eq!(parse_wire_packet(&bad_hdr, &key), None);
 
-        // Replay sequence number validation (including u32 wrap-around)
+        // Strict monotonic sequence validation
         assert!(seq_is_newer(2, 1));
         assert!(!seq_is_newer(1, 1));
         assert!(!seq_is_newer(1, 2));
-        assert!(seq_is_newer(0, u32::MAX));
-        assert!(!seq_is_newer(u32::MAX, 0));
+        assert!(!seq_is_newer(0, u32::MAX));
     }
 
     #[test]
     fn csprng_fills_random_bytes() {
-        let mut a = [0u8; 6];
-        let mut b = [0u8; 6];
+        let mut a = [0u8; 16];
+        let mut b = [0u8; 16];
         unsafe {
             assert!(crate::win32::fill_csprng(&mut a));
             assert!(crate::win32::fill_csprng(&mut b));
@@ -386,16 +515,20 @@ mod tests {
     }
 
     #[test]
-    fn upnp_parsers_handle_large_fritzbox_xml_igd2_and_ssdp_location() {
+    fn upnp_parsers_enforce_gateway_pinning_and_handle_large_fritzbox_xml() {
+        let gw = [192, 168, 178, 1];
         let ssdp = b"HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: http://192.168.178.1:49000/igddesc.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
-        let (ip, port, path, plen) = parse_ssdp_location(ssdp).expect("valid FRITZ!Box SSDP");
-        assert_eq!(ip, [192, 168, 178, 1]);
+        let (ip, port, path, plen) = parse_ssdp_location(ssdp, gw).expect("valid FRITZ!Box SSDP");
+        assert_eq!(ip, gw);
         assert_eq!(port, 49000);
         assert_eq!(&path[..plen], b"/igddesc.xml");
 
-        // Must reject non-LAN IPs in LOCATION (strict zero-external-server invariant)
-        let ext_ssdp = b"HTTP/1.1 200 OK\r\nLOCATION: http://8.8.8.8:80/desc.xml\r\n\r\n";
-        assert!(parse_ssdp_location(ext_ssdp).is_none());
+        // Anti-SSRF (CWE-918): reject non-gateway private IP, link-local, loopback, public IP, and path traversal!
+        assert!(parse_ssdp_location(b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.178.55:8080/admin\r\n\r\n", gw).is_none());
+        assert!(parse_ssdp_location(b"HTTP/1.1 200 OK\r\nLOCATION: http://169.254.169.254/latest/meta-data\r\n\r\n", gw).is_none());
+        assert!(parse_ssdp_location(b"HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:8080/desc.xml\r\n\r\n", gw).is_none());
+        assert!(parse_ssdp_location(b"HTTP/1.1 200 OK\r\nLOCATION: http://8.8.8.8:80/desc.xml\r\n\r\n", gw).is_none());
+        assert!(parse_ssdp_location(b"HTTP/1.1 200 OK\r\nLOCATION: http://192.168.178.1:49000/../secret\r\n\r\n", gw).is_none());
 
         // Realistic > 4 KB FRITZ!Box igddesc.xml (previously truncated at 2048 bytes!)
         let mut big_xml = Vec::new();
@@ -410,17 +543,21 @@ mod tests {
             b"<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/igdupnp/control/WANIPConn1</controlURL></service></device></root>"
         );
         assert!(big_xml.len() > 4096);
-        let (ctrl, clen, is_ppp, ver) = parse_upnp_service(&big_xml).expect("parse >4KB XML");
+        let (ctrl, clen, is_ppp, ver) = parse_upnp_service(&big_xml, gw, 49000).expect("parse >4KB XML");
         assert_eq!(&ctrl[..clen], b"/igdupnp/control/WANIPConn1");
         assert!(!is_ppp);
         assert_eq!(ver, 1);
 
-        // IGDv2 + controlURL appearing before serviceType + absolute http:// controlURL
+        // IGDv2 + controlURL appearing before serviceType + same-origin absolute http:// controlURL
         let igd2 = b"<service><controlURL>http://192.168.178.1:49000/igd2upnp/control/WANIPConn1</controlURL><serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType></service>";
-        let (ctrl2, clen2, is_ppp2, ver2) = parse_upnp_service(igd2).expect("parse IGDv2");
+        let (ctrl2, clen2, is_ppp2, ver2) = parse_upnp_service(igd2, gw, 49000).expect("parse IGDv2");
         assert_eq!(&ctrl2[..clen2], b"/igd2upnp/control/WANIPConn1");
         assert!(!is_ppp2);
         assert_eq!(ver2, 2);
+
+        // Anti-SSRF: cross-origin controlURL pointing to another host/port must be rejected
+        let evil_ctrl = b"<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>http://192.168.178.99:8080/evil</controlURL></service>";
+        assert!(parse_upnp_service(evil_ctrl, gw, 49000).is_none());
 
         // HTTP status & GetExternalIPAddress parsing
         assert!(http_status_is_200(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
@@ -453,21 +590,32 @@ mod tests {
             ioctlsocket(hs, FIONBIO, &mut nb);
             ioctlsocket(gs, FIONBIO, &mut nb);
 
-            let key = [9, 8, 7, 6, 5, 4];
+            let key = [9u8; 16];
+            let client_nonce = [1u8; 8];
+            let server_chal = [2u8; 8];
+            let s2c = derive_session_key(&key, b"S2C", &client_nonce, &server_chal, 1);
+
             let mut guest = NetSession::new();
             guest.wsa_ready = true;
             guest.sock = gs;
             guest.mode = NetMode::Joining;
             guest.key = key;
+            guest.join_stage = 1;
+            guest.join_nonce = client_nonce;
+            guest.server_challenge = server_chal;
+            guest.host_local_addr = haddr;
+            guest.host_locked_addr = haddr;
+            guest.host_locked = true;
+            guest.tx_salt = [3u8; 8];
 
-            // Send a stray 10-byte garbage UDP datagram BEFORE a real 56-byte PKT_WELCOME
+            // Send a stray 10-byte garbage UDP datagram BEFORE a real 76-byte PKT_WELCOME
             let junk = b"STRAY12345";
             sendto(hs, junk.as_ptr(), junk.len() as i32, 0, &gaddr, core::mem::size_of::<SOCKADDR_IN>() as i32);
 
             let mut welcome = [0u8; PKT_LEN];
             let mut payload = [0u8; 44];
             payload[16..20].copy_from_slice(b"HOST");
-            build_wire_packet(&mut welcome, 2, 1, 1, &key, &payload);
+            build_wire_packet(&mut welcome, PKT_WELCOME, 1, 1, &[4u8; 8], &s2c, &payload);
             sendto(hs, welcome.as_ptr(), PKT_LEN as i32, 0, &gaddr, core::mem::size_of::<SOCKADDR_IN>() as i32);
 
             std::thread::sleep(std::time::Duration::from_millis(15));
@@ -479,6 +627,27 @@ mod tests {
 
             closesocket(hs);
             closesocket(gs);
+        }
+    }
+
+    #[test]
+    fn global_size_bounds_allocation_check() {
+        use crate::win32::{GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalSize};
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, 12);
+            assert!(!h.is_null());
+            assert!(GlobalSize(h) >= 12);
+            GlobalFree(h);
+        }
+    }
+
+    #[test]
+    fn default_gateway_probe_returns_valid_non_loopback_or_zero() {
+        unsafe {
+            let gw = crate::win32::detect_default_gateway_ipv4();
+            // In networked environments this is the router LAN IP (e.g. 192.168.178.1); never loopback/link-local
+            assert_ne!(gw[0], 127);
+            assert!(!(gw[0] == 169 && gw[1] == 254));
         }
     }
 }

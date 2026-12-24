@@ -332,6 +332,7 @@ unsafe extern "system" {
         dwMaximumWorkingSetSize: usize,
     ) -> i32;
     pub fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> HGLOBAL;
+    pub fn GlobalSize(hMem: HGLOBAL) -> usize;
     pub fn GlobalLock(hMem: HGLOBAL) -> *mut c_void;
     pub fn GlobalUnlock(hMem: HGLOBAL) -> i32;
     pub fn GlobalFree(hMem: HGLOBAL) -> HGLOBAL;
@@ -570,13 +571,19 @@ pub unsafe fn read_ascii_from_clipboard(hwnd: HWND, out: &mut [u8]) -> usize {
         CloseClipboard();
         return 0;
     }
+    let alloc_size = GlobalSize(hmem);
+    if alloc_size == 0 {
+        CloseClipboard();
+        return 0;
+    }
     let ptr = GlobalLock(hmem) as *const u8;
     if ptr.is_null() {
         CloseClipboard();
         return 0;
     }
+    let max_len = out.len().min(alloc_size);
     let mut len = 0usize;
-    while len < out.len() {
+    while len < max_len {
         let b = *ptr.add(len);
         if b == 0 {
             break;
@@ -763,9 +770,28 @@ pub unsafe fn create_rgba_icon(w: i32, h: i32, draw: &mut dyn FnMut(&mut [u32]))
     icon
 }
 
-/// Fill `buf` using Windows OS CSPRNG (`advapi32!SystemFunction036` / `RtlGenRandom`).
-/// Loaded on-demand only when creating a lobby (0 extra startup RAM / DLL imports when solo!).
+/// Fill `buf` using Windows OS CSPRNG (`bcrypt!BCryptGenRandom`, with `advapi32!SystemFunction036` fallback).
+/// Loaded on-demand only when networking runs (0 extra startup RAM / DLL imports when solo!).
 pub unsafe fn fill_csprng(buf: &mut [u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    let bcr = LoadLibraryA(b"bcrypt.dll\0".as_ptr());
+    if !bcr.is_null() {
+        let p = GetProcAddress(bcr, b"BCryptGenRandom\0".as_ptr());
+        let ok = if !p.is_null() {
+            let f: unsafe extern "system" fn(*mut c_void, *mut u8, u32, u32) -> i32 =
+                core::mem::transmute(p);
+            f(core::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, 0x0000_0002) == 0
+        } else {
+            false
+        };
+        FreeLibrary(bcr);
+        if ok {
+            return true;
+        }
+    }
+
     let adv = LoadLibraryA(b"advapi32.dll\0".as_ptr());
     if adv.is_null() {
         return false;
@@ -778,4 +804,31 @@ pub unsafe fn fill_csprng(buf: &mut [u8]) -> bool {
     }
     FreeLibrary(adv);
     ok
+}
+
+/// Query the Windows routing table (`iphlpapi!GetBestRoute`) for the default IPv4 gateway (0 external packets!).
+/// Used to strictly pin local UPnP SSDP discovery & HTTP requests to the actual router gateway (anti-SSRF).
+pub unsafe fn detect_default_gateway_ipv4() -> [u8; 4] {
+    let iph = LoadLibraryA(b"iphlpapi.dll\0".as_ptr());
+    if iph.is_null() {
+        return [0; 4];
+    }
+    let mut gw = [0u8; 4];
+    let p = GetProcAddress(iph, b"GetBestRoute\0".as_ptr());
+    if !p.is_null() {
+        let f: unsafe extern "system" fn(u32, u32, *mut [u32; 14]) -> u32 = core::mem::transmute(p);
+        let dest = u32::from_ne_bytes([192, 0, 2, 1]); // RFC 5737 TEST-NET-1 -> default route
+        let mut row = [0u32; 14];
+        if f(dest, 0, &mut row) == 0 {
+            let candidate = row[3].to_ne_bytes(); // MIB_IPFORWARDROW.dwForwardNextHop
+            if candidate != [0; 4]
+                && candidate[0] != 127
+                && !(candidate[0] == 169 && candidate[1] == 254)
+            {
+                gw = candidate;
+            }
+        }
+    }
+    FreeLibrary(iph);
+    gw
 }

@@ -3,11 +3,15 @@
 //! Zero-third-party 4-player UDP Lobby networking.
 //!
 //! Strictly ZERO external servers (no Google, no Cloudflare, no third-party STUN/relays):
-//! - Optionally queries only your own local LAN router via UPnP (`239.255.255.250:1900` -> private LAN IP).
-//! - Direct encrypted & MAC-authenticated UDP strictly between Host and up to 3 Guests.
+//! - Optionally queries only your own OS-verified default-gateway LAN router via UPnP (anti-SSRF).
+//! - Direct RFC 8439 ChaCha20-Poly1305 AEAD UDP strictly between Host and up to 3 Guests:
+//!   - 128-bit OS CSPRNG lobby key (`BCryptGenRandom`), fail-closed (no weak PRNG fallback).
+//!   - 2-step single-use CSPRNG challenge-response join handshake (anti capture-replay / slot exhaustion).
+//!   - Per-peer directional 256-bit session keys (`HMAC-SHA256` KDF) with strict source & sequence validation.
 //! - Uses `WSAAsyncSelect` so incoming packets wake our existing Win32 message loop (0 extra threads, 0% idle CPU).
 
-use crate::cat::{CatConfig, next_rng};
+use crate::cat::CatConfig;
+use crate::crypto::{aead_open, aead_seal, hmac_sha256};
 use crate::font::{push_bytes, push_u64};
 use crate::input::InputAnim;
 use crate::win32::*;
@@ -15,16 +19,18 @@ use core::mem;
 
 pub const DEFAULT_PORT: u16 = 42771;
 pub const MAX_REMOTE_PEERS: usize = 3; // Host + 3 guests = 4 cats total
-pub const PKT_LEN: usize = 56;
+pub const PKT_LEN: usize = 76; // 16-byte AAD header + 44-byte ciphertext + 16-byte Poly1305 tag
 pub const PEER_TIMEOUT_MS: u64 = 15_000;
 pub const KEEPALIVE_MS: u64 = 2_500;
 pub const SEND_MIN_GAP_MS: u64 = 28;
+const PENDING_JOIN_TTL_MS: u64 = 8_000;
 
-const PKT_JOIN: u8 = 1;
-const PKT_WELCOME: u8 = 2;
-const PKT_STATE: u8 = 3;
-const PKT_LEAVE: u8 = 4;
-const PKT_KEEPALIVE: u8 = 5;
+pub const PKT_JOIN: u8 = 1;
+pub const PKT_WELCOME: u8 = 2;
+pub const PKT_STATE: u8 = 3;
+pub const PKT_LEAVE: u8 = 4;
+pub const PKT_CHALLENGE: u8 = 5;
+pub const PKT_JOIN_ACK: u8 = 6;
 
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
@@ -43,7 +49,7 @@ pub struct LobbyCode {
     pub ext_ip: [u8; 4],
     pub port: u16,
     pub local_ip: [u8; 4],
-    pub key: [u8; 6],
+    pub key: [u8; 16],
 }
 
 pub struct RemotePeer {
@@ -57,6 +63,10 @@ pub struct RemotePeer {
     pub last_slap_l: u8,
     pub last_slap_r: u8,
     pub has_synced_slap: bool,
+    pub rx_key: [u8; 32], // Per-peer Guest->Host ChaCha20-Poly1305 key (C2S)
+    pub tx_key: [u8; 32], // Per-peer Host->Guest ChaCha20-Poly1305 key (S2C)
+    pub tx_salt: [u8; 8], // Per-peer CSPRNG nonce salt
+    pub tx_seq: u32,
     pub last_rx_seq: u32,
     pub has_rx_seq: bool,
     pub last_rx_tick: u64,
@@ -96,6 +106,10 @@ impl RemotePeer {
             last_slap_l: 0,
             last_slap_r: 0,
             has_synced_slap: false,
+            rx_key: [0; 32],
+            tx_key: [0; 32],
+            tx_salt: [0; 8],
+            tx_seq: 0,
             last_rx_seq: 0,
             has_rx_seq: false,
             last_rx_tick: 0,
@@ -108,6 +122,32 @@ impl RemotePeer {
             n += 1;
         }
         &self.name[..n]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingJoin {
+    active: bool,
+    addr: SOCKADDR_IN,
+    client_nonce: [u8; 8],
+    server_challenge: [u8; 8],
+    expires_tick: u64,
+}
+
+impl PendingJoin {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            addr: SOCKADDR_IN {
+                sin_family: 0,
+                sin_port: 0,
+                sin_addr: [0; 4],
+                sin_zero: [0; 8],
+            },
+            client_nonce: [0; 8],
+            server_challenge: [0; 8],
+            expires_tick: 0,
+        }
     }
 }
 
@@ -160,8 +200,9 @@ pub struct NetSession {
     pub mode: NetMode,
     pub my_slot: u8, // 0 when host, 1..=3 when guest
     pub port: u16,
-    pub key: [u8; 6],
-    pub lobby_code_str: [u8; 44],
+    pub key: [u8; 16],
+    pub handshake_key: [u8; 32],
+    pub lobby_code_str: [u8; 64],
     pub lobby_code_len: usize,
     pub upnp_ok: bool,
     pub has_ext_ip: bool,
@@ -169,13 +210,23 @@ pub struct NetSession {
     pub status_len: usize,
     pub status_until_tick: u64,
 
-    // Guest endpoints (tries both ext & local until host answers)
+    // Guest endpoints & handshake/session state
     pub host_ext_addr: SOCKADDR_IN,
     pub host_local_addr: SOCKADDR_IN,
     pub host_locked_addr: SOCKADDR_IN,
     pub host_locked: bool,
+    pub join_stage: u8, // 0 = awaiting CHALLENGE, 1 = awaiting WELCOME
+    pub join_stage_tick: u64,
+    pub join_nonce: [u8; 8],
+    pub server_challenge: [u8; 8],
+    pub host_rx_key: [u8; 32], // Host->Guest ChaCha20-Poly1305 key (S2C)
+    pub host_tx_key: [u8; 32], // Guest->Host ChaCha20-Poly1305 key (C2S)
+    pub tx_salt: [u8; 8],
 
     pub peers: [RemotePeer; MAX_REMOTE_PEERS],
+    pending_joins: [PendingJoin; 4],
+    used_join_nonces: [[u8; 8]; 16],
+    used_join_nonce_idx: usize,
     pub tx_seq: u32,
     pub host_last_rx_seq: u32,
     pub has_host_rx_seq: bool,
@@ -192,8 +243,9 @@ impl NetSession {
             mode: NetMode::Solo,
             my_slot: 0,
             port: DEFAULT_PORT,
-            key: [0; 6],
-            lobby_code_str: [0; 44],
+            key: [0; 16],
+            handshake_key: [0; 32],
+            lobby_code_str: [0; 64],
             lobby_code_len: 0,
             upnp_ok: false,
             has_ext_ip: false,
@@ -219,8 +271,23 @@ impl NetSession {
                 sin_zero: [0; 8],
             },
             host_locked: false,
+            join_stage: 0,
+            join_stage_tick: 0,
+            join_nonce: [0; 8],
+            server_challenge: [0; 8],
+            host_rx_key: [0; 32],
+            host_tx_key: [0; 32],
+            tx_salt: [0; 8],
             peers: [RemotePeer::empty(), RemotePeer::empty(), RemotePeer::empty()],
-            tx_seq: 1,
+            pending_joins: [
+                PendingJoin::empty(),
+                PendingJoin::empty(),
+                PendingJoin::empty(),
+                PendingJoin::empty(),
+            ],
+            used_join_nonces: [[0; 8]; 16],
+            used_join_nonce_idx: 0,
+            tx_seq: 0,
             host_last_rx_seq: 0,
             has_host_rx_seq: false,
             last_tx_tick: 0,
@@ -293,43 +360,77 @@ impl NetSession {
         }
     }
 
+    unsafe fn send_to_guest(&mut self, slot_idx: usize, pkt_type: u8, wire_slot: u8, payload: &[u8; 44]) {
+        if self.sock == INVALID_SOCKET || slot_idx >= MAX_REMOTE_PEERS || !self.peers[slot_idx].active {
+            return;
+        }
+        if self.peers[slot_idx].tx_seq == u32::MAX {
+            return;
+        }
+        self.peers[slot_idx].tx_seq += 1;
+        let seq = self.peers[slot_idx].tx_seq;
+        let mut pkt = [0u8; PKT_LEN];
+        build_wire_packet(
+            &mut pkt,
+            pkt_type,
+            wire_slot,
+            seq,
+            &self.peers[slot_idx].tx_salt,
+            &self.peers[slot_idx].tx_key,
+            payload,
+        );
+        sendto(
+            self.sock,
+            pkt.as_ptr(),
+            PKT_LEN as i32,
+            0,
+            &self.peers[slot_idx].addr,
+            mem::size_of::<SOCKADDR_IN>() as i32,
+        );
+    }
+
+    unsafe fn broadcast_to_guests(&mut self, pkt_type: u8, wire_slot: u8, payload: &[u8; 44], skip_idx: Option<usize>) {
+        let mut i = 0;
+        while i < MAX_REMOTE_PEERS {
+            if self.peers[i].active && skip_idx != Some(i) {
+                self.send_to_guest(i, pkt_type, wire_slot, payload);
+            }
+            i += 1;
+        }
+    }
+
+    unsafe fn send_to_host_session(&mut self, pkt_type: u8, payload: &[u8; 44]) {
+        if self.sock == INVALID_SOCKET || !self.host_locked || self.tx_seq == u32::MAX {
+            return;
+        }
+        self.tx_seq += 1;
+        let mut pkt = [0u8; PKT_LEN];
+        build_wire_packet(
+            &mut pkt,
+            pkt_type,
+            self.my_slot,
+            self.tx_seq,
+            &self.tx_salt,
+            &self.host_tx_key,
+            payload,
+        );
+        sendto(
+            self.sock,
+            pkt.as_ptr(),
+            PKT_LEN as i32,
+            0,
+            &self.host_locked_addr,
+            mem::size_of::<SOCKADDR_IN>() as i32,
+        );
+    }
+
     pub unsafe fn leave(&mut self) {
         if self.sock != INVALID_SOCKET && self.mode != NetMode::Solo {
-            // Best-effort graceful leave notification
-            let mut pkt = [0u8; PKT_LEN];
-            self.tx_seq = self.tx_seq.wrapping_add(1);
-            build_wire_packet(
-                &mut pkt,
-                PKT_LEAVE,
-                self.my_slot,
-                self.tx_seq,
-                &self.key,
-                &[0u8; 44],
-            );
+            // Best-effort graceful leave notification encrypted with per-peer session key
             if self.mode == NetMode::Hosting {
-                let mut i = 0;
-                while i < MAX_REMOTE_PEERS {
-                    if self.peers[i].active {
-                        sendto(
-                            self.sock,
-                            pkt.as_ptr(),
-                            PKT_LEN as i32,
-                            0,
-                            &self.peers[i].addr,
-                            mem::size_of::<SOCKADDR_IN>() as i32,
-                        );
-                    }
-                    i += 1;
-                }
-            } else if self.host_locked {
-                sendto(
-                    self.sock,
-                    pkt.as_ptr(),
-                    PKT_LEN as i32,
-                    0,
-                    &self.host_locked_addr,
-                    mem::size_of::<SOCKADDR_IN>() as i32,
-                );
+                self.broadcast_to_guests(PKT_LEAVE, 0, &[0u8; 44], None);
+            } else if self.mode == NetMode::Joined && self.host_locked {
+                self.send_to_host_session(PKT_LEAVE, &[0u8; 44]);
             }
         }
 
@@ -343,20 +444,37 @@ impl NetSession {
         }
         self.mode = NetMode::Solo;
         self.my_slot = 0;
+        self.key = [0; 16];
+        self.handshake_key = [0; 32];
+        self.host_rx_key = [0; 32];
+        self.host_tx_key = [0; 32];
+        self.tx_salt = [0; 8];
+        self.join_stage = 0;
+        self.join_stage_tick = 0;
+        self.join_nonce = [0; 8];
+        self.server_challenge = [0; 8];
         self.upnp_ok = false;
         self.has_ext_ip = false;
         self.host_locked = false;
         self.has_host_rx_seq = false;
         self.host_last_rx_seq = 0;
+        self.tx_seq = 0;
         self.lobby_code_len = 0;
         let mut i = 0;
         while i < MAX_REMOTE_PEERS {
             self.peers[i] = RemotePeer::empty();
             i += 1;
         }
+        let mut j = 0;
+        while j < self.pending_joins.len() {
+            self.pending_joins[j] = PendingJoin::empty();
+            j += 1;
+        }
+        self.used_join_nonces = [[0; 8]; 16];
+        self.used_join_nonce_idx = 0;
     }
 
-    /// Create a zero-third-party Host lobby, bind UDP, attempt local router UPnP, copy `MDOG-...` code to clipboard!
+    /// Create a zero-third-party Host lobby, bind UDP, attempt gateway-pinned UPnP, copy `MDOG-...` code to clipboard!
     pub unsafe fn create_lobby(
         &mut self,
         hwnd: HWND,
@@ -364,11 +482,17 @@ impl NetSession {
         explicit_ext_ip: [u8; 4],
         prefer_explicit_ip: bool,
         now: u64,
-        rng_seed: u32,
     ) -> bool {
         self.leave();
         if !self.ensure_wsa() {
             self.set_status(b"NET INIT FAILED", now, 4000);
+            return false;
+        }
+
+        // Generate 128-bit cryptographically secure random lobby key via OS CSPRNG (fail closed!)
+        let mut key = [0u8; 16];
+        if !fill_csprng(&mut key) {
+            self.set_status(b"CSPRNG FAILED", now, 4000);
             return false;
         }
 
@@ -404,7 +528,7 @@ impl NetSession {
         let (lan_ip, vpn_ip) = detect_local_ipv4s();
         let best_local = if vpn_ip != [0; 4] { vpn_ip } else { lan_ip };
 
-        // Strictly local LAN UPnP attempt against own home router (zero third-party servers!)
+        // Strictly gateway-pinned local LAN UPnP attempt (zero third-party servers, anti-SSRF!)
         let upnp_res = upnp_try_map(lan_ip, actual_port);
         let mut upnp_ok = false;
         if let Some(mapping) = upnp_res.mapping {
@@ -417,25 +541,6 @@ impl NetSession {
             ext_ip = upnp_res.ext_ip;
         } else if ext_ip == [0; 4] && !upnp_res.cgnat && explicit_ext_ip != [0; 4] {
             ext_ip = explicit_ext_ip;
-        }
-
-        // Generate 48-bit cryptographically secure random lobby auth/encryption key via OS CSPRNG
-        let mut key = [0u8; 6];
-        if !fill_csprng(&mut key) {
-            let mut rng = (now as u32)
-                ^ GetCurrentProcessId().wrapping_mul(0x9E37_79B9)
-                ^ rng_seed
-                ^ ((actual_port as u32) << 16);
-            let r1 = next_rng(&mut rng);
-            let r2 = next_rng(&mut rng);
-            key = [
-                (r1 & 0xFF) as u8,
-                ((r1 >> 8) & 0xFF) as u8,
-                ((r1 >> 16) & 0xFF) as u8,
-                ((r1 >> 24) & 0xFF) as u8,
-                (r2 & 0xFF) as u8,
-                ((r2 >> 8) & 0xFF) as u8,
-            ];
         }
 
         let code = LobbyCode {
@@ -451,6 +556,7 @@ impl NetSession {
         self.my_slot = 0;
         self.port = actual_port;
         self.key = key;
+        self.handshake_key = derive_handshake_key(&key);
         self.upnp_ok = upnp_ok;
         self.has_ext_ip = ext_ip != [0; 4];
         self.last_tx_tick = now;
@@ -473,10 +579,10 @@ impl NetSession {
     pub unsafe fn join_from_clipboard(
         &mut self,
         hwnd: HWND,
-        cat: CatConfig,
-        name: &[u8; 8],
-        input_count: u64,
-        anim: &InputAnim,
+        _cat: CatConfig,
+        _name: &[u8; 8],
+        _input_count: u64,
+        _anim: &InputAnim,
         now: u64,
     ) -> bool {
         let mut clip = [0u8; 128];
@@ -493,6 +599,13 @@ impl NetSession {
         self.leave();
         if !self.ensure_wsa() {
             self.set_status(b"NET INIT FAILED", now, 4000);
+            return false;
+        }
+
+        let mut join_nonce = [0u8; 8];
+        let mut tx_salt = [0u8; 8];
+        if !fill_csprng(&mut join_nonce) || !fill_csprng(&mut tx_salt) {
+            self.set_status(b"CSPRNG FAILED", now, 4000);
             return false;
         }
 
@@ -518,32 +631,56 @@ impl NetSession {
         self.my_slot = 0;
         self.port = code.port;
         self.key = code.key;
+        self.handshake_key = derive_handshake_key(&code.key);
+        self.join_stage = 0;
+        self.join_stage_tick = now;
+        self.join_nonce = join_nonce;
+        self.server_challenge = [0; 8];
+        self.tx_salt = tx_salt;
+        self.tx_seq = 0;
         self.host_ext_addr = make_sockaddr(code.ext_ip, code.port);
         self.host_local_addr = make_sockaddr(code.local_ip, code.port);
         self.host_locked = false;
         self.last_host_rx_tick = now;
         self.lobby_code_len = encode_lobby_code(code, &mut self.lobby_code_str);
 
-        self.send_join_probe(cat, name, input_count, anim, now);
+        self.send_join_probe(now);
         self.set_status(b"JOINING LOBBY...", now, 4000);
         true
     }
 
-    unsafe fn send_join_probe(
-        &mut self,
-        cat: CatConfig,
-        name: &[u8; 8],
-        input_count: u64,
-        anim: &InputAnim,
-        now: u64,
-    ) {
+    unsafe fn send_join_probe(&mut self, now: u64) {
         if self.sock == INVALID_SOCKET {
             return;
         }
-        let payload = pack_state_payload(cat, name, input_count, anim, now, 1);
+        // If challenge-ack timed out (e.g. lost WELCOME), restart with a fresh client nonce.
+        if self.join_stage == 1 && now.saturating_sub(self.join_stage_tick) >= 3_600 {
+            let mut fresh = [0u8; 8];
+            if fill_csprng(&mut fresh) {
+                self.join_nonce = fresh;
+            }
+            self.join_stage = 0;
+            self.host_locked = false;
+            self.join_stage_tick = now;
+        }
+
+        if self.join_stage == 1 && self.host_locked {
+            self.send_join_ack(now);
+            return;
+        }
+
+        let mut payload = [0u8; 44];
+        payload[0..8].copy_from_slice(&self.join_nonce);
+        let mut nonce_hi = [0u8; 8];
+        if !fill_csprng(&mut nonce_hi) {
+            return;
+        }
+        if self.tx_seq == u32::MAX {
+            return;
+        }
+        self.tx_seq += 1;
         let mut pkt = [0u8; PKT_LEN];
-        self.tx_seq = self.tx_seq.wrapping_add(1);
-        build_wire_packet(&mut pkt, PKT_JOIN, 0, self.tx_seq, &self.key, &payload);
+        build_wire_packet(&mut pkt, PKT_JOIN, 0, self.tx_seq, &nonce_hi, &self.handshake_key, &payload);
 
         if self.host_ext_addr.sin_addr != [0; 4] {
             sendto(
@@ -570,6 +707,31 @@ impl NetSession {
         self.last_tx_tick = now;
     }
 
+    unsafe fn send_join_ack(&mut self, now: u64) {
+        if self.sock == INVALID_SOCKET || !self.host_locked || self.tx_seq == u32::MAX {
+            return;
+        }
+        let mut payload = [0u8; 44];
+        payload[0..8].copy_from_slice(&self.join_nonce);
+        payload[8..16].copy_from_slice(&self.server_challenge);
+        let mut nonce_hi = [0u8; 8];
+        if !fill_csprng(&mut nonce_hi) {
+            return;
+        }
+        self.tx_seq += 1;
+        let mut pkt = [0u8; PKT_LEN];
+        build_wire_packet(&mut pkt, PKT_JOIN_ACK, 0, self.tx_seq, &nonce_hi, &self.handshake_key, &payload);
+        sendto(
+            self.sock,
+            pkt.as_ptr(),
+            PKT_LEN as i32,
+            0,
+            &self.host_locked_addr,
+            mem::size_of::<SOCKADDR_IN>() as i32,
+        );
+        self.last_tx_tick = now;
+    }
+
     /// Send local player's state snapshot (throttled unless `force == true`).
     pub unsafe fn send_local_state(
         &mut self,
@@ -587,39 +749,15 @@ impl NetSession {
             return;
         }
         if self.mode == NetMode::Joining {
-            self.send_join_probe(cat, name, input_count, anim, now);
+            self.send_join_probe(now);
             return;
         }
 
         let payload = pack_state_payload(cat, name, input_count, anim, now, self.total_cats() as u8);
-        let mut pkt = [0u8; PKT_LEN];
-        self.tx_seq = self.tx_seq.wrapping_add(1);
-        build_wire_packet(&mut pkt, PKT_STATE, self.my_slot, self.tx_seq, &self.key, &payload);
-
         if self.mode == NetMode::Hosting {
-            let mut i = 0;
-            while i < MAX_REMOTE_PEERS {
-                if self.peers[i].active {
-                    sendto(
-                        self.sock,
-                        pkt.as_ptr(),
-                        PKT_LEN as i32,
-                        0,
-                        &self.peers[i].addr,
-                        mem::size_of::<SOCKADDR_IN>() as i32,
-                    );
-                }
-                i += 1;
-            }
+            self.broadcast_to_guests(PKT_STATE, 0, &payload, None);
         } else if self.mode == NetMode::Joined && self.host_locked {
-            sendto(
-                self.sock,
-                pkt.as_ptr(),
-                PKT_LEN as i32,
-                0,
-                &self.host_locked_addr,
-                mem::size_of::<SOCKADDR_IN>() as i32,
-            );
+            self.send_to_host_session(PKT_STATE, &payload);
         }
         self.last_tx_tick = now;
     }
@@ -661,21 +799,15 @@ impl NetSession {
                 break;
             }
             count += 1;
-            if n != PKT_LEN as i32 {
+            if n != PKT_LEN as i32 || pkt[0] != b'M' || pkt[1] != b'2' {
                 continue;
             }
-
-            let Some((pkt_type, slot, seq, payload)) = parse_wire_packet(&pkt, &self.key) else {
-                continue; // Silently drop unauthenticated / malformed traffic
-            };
 
             match self.mode {
                 NetMode::Hosting => {
                     if self.handle_host_packet(
-                        pkt_type,
-                        seq,
+                        &pkt,
                         from,
-                        &payload,
                         local_cat,
                         local_name,
                         local_count,
@@ -686,7 +818,15 @@ impl NetSession {
                     }
                 }
                 NetMode::Joining | NetMode::Joined => {
-                    if self.handle_guest_packet(pkt_type, slot, seq, from, &payload, now) {
+                    if self.handle_guest_packet(
+                        &pkt,
+                        from,
+                        local_cat,
+                        local_name,
+                        local_count,
+                        local_anim,
+                        now,
+                    ) {
                         changed = true;
                     }
                 }
@@ -696,90 +836,193 @@ impl NetSession {
         changed
     }
 
+    fn is_configured_host(&self, from: &SOCKADDR_IN) -> bool {
+        (self.host_ext_addr.sin_addr != [0; 4] && addr_eq(from, &self.host_ext_addr))
+            || (self.host_local_addr.sin_addr != [0; 4] && addr_eq(from, &self.host_local_addr))
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn handle_host_packet(
         &mut self,
-        pkt_type: u8,
-        seq: u32,
+        pkt: &[u8; PKT_LEN],
         from: SOCKADDR_IN,
-        payload: &[u8; 44],
         local_cat: CatConfig,
         local_name: &[u8; 8],
         local_count: u64,
         local_anim: &InputAnim,
         now: u64,
     ) -> bool {
-        // Find existing peer slot by source address
-        let mut idx: Option<usize> = None;
-        let mut i = 0;
-        while i < MAX_REMOTE_PEERS {
-            if self.peers[i].active
-                && self.peers[i].addr.sin_addr == from.sin_addr
-                && self.peers[i].addr.sin_port == from.sin_port
-            {
-                idx = Some(i);
-                break;
-            }
-            i += 1;
-        }
+        let pkt_type = pkt[2];
 
-        // Replay protection for existing peers (allow fresh JOIN to resync seq)
-        if let Some(existing) = idx {
-            if pkt_type != PKT_JOIN && self.peers[existing].has_rx_seq {
-                if !seq_is_newer(seq, self.peers[existing].last_rx_seq) {
+        // 1. Handshake Step 1: PKT_JOIN -> issue single-use CSPRNG challenge (NEVER allocates peer slot!)
+        if pkt_type == PKT_JOIN {
+            let Some((_, _, _, payload)) = parse_wire_packet(pkt, &self.handshake_key) else {
+                return false;
+            };
+            let mut client_nonce = [0u8; 8];
+            client_nonce.copy_from_slice(&payload[0..8]);
+            if client_nonce == [0; 8] {
+                return false;
+            }
+            // Reject already-consumed client nonces so replayed JOIN packets cannot even touch pending_joins
+            let mut u = 0;
+            while u < self.used_join_nonces.len() {
+                if self.used_join_nonces[u] == client_nonce {
                     return false;
                 }
+                u += 1;
             }
-            self.peers[existing].last_rx_seq = seq;
-            self.peers[existing].has_rx_seq = true;
-        }
-
-        if pkt_type == PKT_LEAVE {
-            if let Some(slot_idx) = idx {
-                let left_slot = (slot_idx + 1) as u8;
-                self.peers[slot_idx] = RemotePeer::empty();
-                // Notify remaining guests that this slot left
-                let mut fwd = [0u8; PKT_LEN];
-                self.tx_seq = self.tx_seq.wrapping_add(1);
-                build_wire_packet(&mut fwd, PKT_LEAVE, left_slot, self.tx_seq, &self.key, &[0u8; 44]);
-                self.broadcast_to_guests(&fwd, None);
-                return true;
+            let mut server_challenge = [0u8; 8];
+            if !fill_csprng(&mut server_challenge) {
+                return false;
             }
-            return false;
-        }
+            let mut nonce_hi = [0u8; 8];
+            if !fill_csprng(&mut nonce_hi) {
+                return false;
+            }
 
-        let slot_idx = match idx {
-            Some(existing) => existing,
-            None => {
-                // Assign first free guest slot (0..3 -> wire slot 1..=3)
-                let mut free = None;
+            // Reuse existing pending slot for same `from`, else first expired/free slot, else oldest
+            let mut target = 0usize;
+            let mut found = false;
+            let mut i = 0;
+            while i < self.pending_joins.len() {
+                if self.pending_joins[i].active && addr_eq(&self.pending_joins[i].addr, &from) {
+                    target = i;
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !found {
+                let mut oldest_exp = u64::MAX;
                 let mut j = 0;
-                while j < MAX_REMOTE_PEERS {
-                    if !self.peers[j].active {
-                        free = Some(j);
+                while j < self.pending_joins.len() {
+                    if !self.pending_joins[j].active || now > self.pending_joins[j].expires_tick {
+                        target = j;
                         break;
+                    }
+                    if self.pending_joins[j].expires_tick < oldest_exp {
+                        oldest_exp = self.pending_joins[j].expires_tick;
+                        target = j;
                     }
                     j += 1;
                 }
-                let Some(f) = free else {
-                    return false; // Lobby full (4/4)
-                };
-                self.peers[f] = RemotePeer::empty();
-                self.peers[f].active = true;
-                self.peers[f].slot = (f + 1) as u8;
-                self.peers[f].addr = from;
-                self.peers[f].last_rx_seq = seq;
-                self.peers[f].has_rx_seq = true;
-                self.peers[f].last_rx_tick = now;
-                f
             }
-        };
 
-        let wire_slot = (slot_idx + 1) as u8;
-        let visual_changed = apply_payload_to_peer(&mut self.peers[slot_idx], payload, now);
+            self.pending_joins[target] = PendingJoin {
+                active: true,
+                addr: from,
+                client_nonce,
+                server_challenge,
+                expires_tick: now.saturating_add(PENDING_JOIN_TTL_MS),
+            };
 
-        if pkt_type == PKT_JOIN {
-            // Send WELCOME with assigned slot + Host's own cat & state
+            let mut chal_pay = [0u8; 44];
+            chal_pay[0..8].copy_from_slice(&client_nonce);
+            chal_pay[8..16].copy_from_slice(&server_challenge);
+            if self.tx_seq == u32::MAX {
+                return false;
+            }
+            self.tx_seq += 1;
+            let mut resp = [0u8; PKT_LEN];
+            build_wire_packet(
+                &mut resp,
+                PKT_CHALLENGE,
+                0,
+                self.tx_seq,
+                &nonce_hi,
+                &self.handshake_key,
+                &chal_pay,
+            );
+            sendto(
+                self.sock,
+                resp.as_ptr(),
+                PKT_LEN as i32,
+                0,
+                &from,
+                mem::size_of::<SOCKADDR_IN>() as i32,
+            );
+            return false;
+        }
+
+        // 2. Handshake Step 2: PKT_JOIN_ACK -> verify & consume single-use challenge, allocate peer + session keys!
+        if pkt_type == PKT_JOIN_ACK {
+            let Some((_, _, _, payload)) = parse_wire_packet(pkt, &self.handshake_key) else {
+                return false;
+            };
+            let mut client_nonce = [0u8; 8];
+            let mut server_challenge = [0u8; 8];
+            client_nonce.copy_from_slice(&payload[0..8]);
+            server_challenge.copy_from_slice(&payload[8..16]);
+
+            let mut match_idx: Option<usize> = None;
+            let mut i = 0;
+            while i < self.pending_joins.len() {
+                let p = self.pending_joins[i];
+                if p.active
+                    && now <= p.expires_tick
+                    && addr_eq(&p.addr, &from)
+                    && p.client_nonce == client_nonce
+                    && p.server_challenge == server_challenge
+                {
+                    match_idx = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(pi) = match_idx else {
+                return false; // Invalid, expired, wrong source, or replayed JOIN_ACK!
+            };
+            // Single-use: consume challenge & remember client_nonce so replays are rejected immediately
+            self.pending_joins[pi] = PendingJoin::empty();
+            self.used_join_nonces[self.used_join_nonce_idx] = client_nonce;
+            self.used_join_nonce_idx = (self.used_join_nonce_idx + 1) % self.used_join_nonces.len();
+
+            // Reuse existing slot if same source re-joined, else allocate first free slot
+            let mut slot_opt: Option<usize> = None;
+            let mut j = 0;
+            while j < MAX_REMOTE_PEERS {
+                if self.peers[j].active && addr_eq(&self.peers[j].addr, &from) {
+                    slot_opt = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if slot_opt.is_none() {
+                let mut k = 0;
+                while k < MAX_REMOTE_PEERS {
+                    if !self.peers[k].active {
+                        slot_opt = Some(k);
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+            let Some(slot_idx) = slot_opt else {
+                return false; // Lobby full (4/4)
+            };
+
+            let mut tx_salt = [0u8; 8];
+            if !fill_csprng(&mut tx_salt) {
+                return false;
+            }
+
+            let wire_slot = (slot_idx + 1) as u8;
+            let rx_key = derive_session_key(&self.key, b"C2S", &client_nonce, &server_challenge, wire_slot);
+            let tx_key = derive_session_key(&self.key, b"S2C", &client_nonce, &server_challenge, wire_slot);
+
+            self.peers[slot_idx] = RemotePeer::empty();
+            self.peers[slot_idx].active = true;
+            self.peers[slot_idx].slot = wire_slot;
+            self.peers[slot_idx].addr = from;
+            self.peers[slot_idx].rx_key = rx_key;
+            self.peers[slot_idx].tx_key = tx_key;
+            self.peers[slot_idx].tx_salt = tx_salt;
+            self.peers[slot_idx].tx_seq = 0;
+            self.peers[slot_idx].has_rx_seq = false;
+            self.peers[slot_idx].last_rx_tick = now;
+
+            // Send WELCOME encrypted under this guest's unique S2C session key
             let host_payload = pack_state_payload(
                 local_cat,
                 local_name,
@@ -788,19 +1031,9 @@ impl NetSession {
                 now,
                 self.total_cats() as u8,
             );
-            let mut welcome = [0u8; PKT_LEN];
-            self.tx_seq = self.tx_seq.wrapping_add(1);
-            build_wire_packet(&mut welcome, PKT_WELCOME, wire_slot, self.tx_seq, &self.key, &host_payload);
-            sendto(
-                self.sock,
-                welcome.as_ptr(),
-                PKT_LEN as i32,
-                0,
-                &from,
-                mem::size_of::<SOCKADDR_IN>() as i32,
-            );
+            self.send_to_guest(slot_idx, PKT_WELCOME, wire_slot, &host_payload);
 
-            // Also immediately send all other already-connected guests' current cats to the newcomer!
+            // Also send all other already-connected guests' current cats to the newcomer
             let mut k = 0;
             while k < MAX_REMOTE_PEERS {
                 if k != slot_idx && self.peers[k].active {
@@ -812,78 +1045,141 @@ impl NetSession {
                         now,
                         self.total_cats() as u8,
                     );
-                    let mut spkt = [0u8; PKT_LEN];
-                    self.tx_seq = self.tx_seq.wrapping_add(1);
-                    build_wire_packet(&mut spkt, PKT_STATE, (k + 1) as u8, self.tx_seq, &self.key, &p_pay);
-                    sendto(
-                        self.sock,
-                        spkt.as_ptr(),
-                        PKT_LEN as i32,
-                        0,
-                        &from,
-                        mem::size_of::<SOCKADDR_IN>() as i32,
-                    );
+                    self.send_to_guest(slot_idx, PKT_STATE, (k + 1) as u8, &p_pay);
                 }
                 k += 1;
             }
+            return true;
         }
 
-        // Relay this guest's live state/cat changes to all OTHER connected guests!
-        if pkt_type == PKT_STATE || pkt_type == PKT_JOIN {
-            let mut fwd = [0u8; PKT_LEN];
-            self.tx_seq = self.tx_seq.wrapping_add(1);
-            build_wire_packet(&mut fwd, PKT_STATE, wire_slot, self.tx_seq, &self.key, payload);
-            self.broadcast_to_guests(&fwd, Some(slot_idx));
-        }
-
-        visual_changed || pkt_type == PKT_JOIN
-    }
-
-    unsafe fn broadcast_to_guests(&self, pkt: &[u8; PKT_LEN], skip_idx: Option<usize>) {
+        // 3. Session packets (PKT_STATE / PKT_LEAVE): MUST come from an authenticated existing peer!
+        let mut idx: Option<usize> = None;
         let mut i = 0;
         while i < MAX_REMOTE_PEERS {
-            if self.peers[i].active && skip_idx != Some(i) {
-                sendto(
-                    self.sock,
-                    pkt.as_ptr(),
-                    PKT_LEN as i32,
-                    0,
-                    &self.peers[i].addr,
-                    mem::size_of::<SOCKADDR_IN>() as i32,
-                );
+            if self.peers[i].active && addr_eq(&self.peers[i].addr, &from) {
+                idx = Some(i);
+                break;
             }
             i += 1;
         }
+        let Some(slot_idx) = idx else {
+            return false; // Unknown sender can NEVER allocate slots or inject state
+        };
+
+        let rx_key = self.peers[slot_idx].rx_key;
+        let Some((pt, _, seq, payload)) = parse_wire_packet(pkt, &rx_key) else {
+            return false;
+        };
+
+        // Strict monotonic replay protection (never skipped for established peers!)
+        if self.peers[slot_idx].has_rx_seq && !seq_is_newer(seq, self.peers[slot_idx].last_rx_seq) {
+            return false;
+        }
+        self.peers[slot_idx].last_rx_seq = seq;
+        self.peers[slot_idx].has_rx_seq = true;
+
+        if pt == PKT_LEAVE {
+            let left_slot = (slot_idx + 1) as u8;
+            self.peers[slot_idx] = RemotePeer::empty();
+            self.broadcast_to_guests(PKT_LEAVE, left_slot, &[0u8; 44], None);
+            return true;
+        }
+
+        if pt == PKT_STATE {
+            let wire_slot = (slot_idx + 1) as u8;
+            let visual_changed = apply_payload_to_peer(&mut self.peers[slot_idx], &payload, now);
+            self.broadcast_to_guests(PKT_STATE, wire_slot, &payload, Some(slot_idx));
+            return visual_changed;
+        }
+
+        false
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn handle_guest_packet(
         &mut self,
-        pkt_type: u8,
-        slot: u8,
-        seq: u32,
+        pkt: &[u8; PKT_LEN],
         from: SOCKADDR_IN,
-        payload: &[u8; 44],
+        local_cat: CatConfig,
+        local_name: &[u8; 8],
+        local_count: u64,
+        local_anim: &InputAnim,
         now: u64,
     ) -> bool {
-        if pkt_type == PKT_WELCOME {
-            self.host_locked_addr = from;
-            self.host_locked = true;
-            self.host_last_rx_seq = seq;
-            self.has_host_rx_seq = true;
-            self.last_host_rx_tick = now;
-            self.my_slot = slot.clamp(1, 3);
-            self.mode = NetMode::Joined;
-            self.set_status(b"JOINED LOBBY!", now, 3000);
-            self.peers[0].active = true;
-            self.peers[0].slot = 0;
-            apply_payload_to_peer(&mut self.peers[0], payload, now);
-            return true;
+        let pkt_type = pkt[2];
+
+        if self.mode == NetMode::Joining {
+            // Origin check: while joining, accept packets strictly from configured host endpoints!
+            if !self.is_configured_host(&from) {
+                return false;
+            }
+
+            if pkt_type == PKT_CHALLENGE && self.join_stage == 0 {
+                let Some((_, _, _, payload)) = parse_wire_packet(pkt, &self.handshake_key) else {
+                    return false;
+                };
+                if payload[0..8] != self.join_nonce {
+                    return false;
+                }
+                self.server_challenge.copy_from_slice(&payload[8..16]);
+                self.host_locked_addr = from;
+                self.host_locked = true;
+                self.join_stage = 1;
+                self.join_stage_tick = now;
+                self.last_host_rx_tick = now;
+                self.send_join_ack(now);
+                return false;
+            }
+
+            if pkt_type == PKT_WELCOME && self.join_stage == 1 && self.host_locked && addr_eq(&from, &self.host_locked_addr) {
+                let wire_slot = pkt[3];
+                if wire_slot < 1 || wire_slot > MAX_REMOTE_PEERS as u8 {
+                    return false;
+                }
+                let rx_key = derive_session_key(&self.key, b"S2C", &self.join_nonce, &self.server_challenge, wire_slot);
+                let tx_key = derive_session_key(&self.key, b"C2S", &self.join_nonce, &self.server_challenge, wire_slot);
+                let Some((_, _, seq, payload)) = parse_wire_packet(pkt, &rx_key) else {
+                    return false;
+                };
+                self.host_rx_key = rx_key;
+                self.host_tx_key = tx_key;
+                self.host_last_rx_seq = seq;
+                self.has_host_rx_seq = true;
+                self.last_host_rx_tick = now;
+                self.tx_seq = 0;
+                self.my_slot = wire_slot;
+                self.mode = NetMode::Joined;
+                self.set_status(b"JOINED LOBBY!", now, 3000);
+                self.peers[0].active = true;
+                self.peers[0].slot = 0;
+                apply_payload_to_peer(&mut self.peers[0], &payload, now);
+
+                // Immediately push our cat/name/count to host under our newly established C2S session key
+                self.send_local_state(local_cat, local_name, local_count, local_anim, now, true);
+                return true;
+            }
+
+            return false;
         }
 
         if self.mode != NetMode::Joined {
             return false;
         }
-        // Replay protection against replayed/out-of-order host packets
+
+        // Strict origin validation: after joining, ONLY accept packets from the locked host endpoint!
+        if !self.host_locked || !addr_eq(&from, &self.host_locked_addr) {
+            return false;
+        }
+        // Never accept handshake/WELCOME packets after already joined!
+        if pkt_type != PKT_STATE && pkt_type != PKT_LEAVE {
+            return false;
+        }
+
+        let Some((pt, slot, seq, payload)) = parse_wire_packet(pkt, &self.host_rx_key) else {
+            return false;
+        };
+
+        // Strict monotonic replay protection against replayed/out-of-order host packets
         if self.has_host_rx_seq && !seq_is_newer(seq, self.host_last_rx_seq) {
             return false;
         }
@@ -891,7 +1187,7 @@ impl NetSession {
         self.has_host_rx_seq = true;
         self.last_host_rx_tick = now;
 
-        if pkt_type == PKT_LEAVE {
+        if pt == PKT_LEAVE {
             if slot == 0 {
                 // Host closed the lobby!
                 self.leave();
@@ -910,12 +1206,11 @@ impl NetSession {
             return false;
         }
 
-        if pkt_type == PKT_STATE && slot != self.my_slot {
+        if pt == PKT_STATE && slot != self.my_slot {
             // Map wire slot (0 = host, other 1..=3 = other guests) into our 3 remote slots
             let target_idx = if slot == 0 {
                 0
             } else {
-                // Find existing or free slot in 1..3
                 let mut found = None;
                 let mut i = 1;
                 while i < MAX_REMOTE_PEERS {
@@ -947,7 +1242,7 @@ impl NetSession {
             let newly_added = !self.peers[target_idx].active;
             self.peers[target_idx].active = true;
             self.peers[target_idx].slot = slot;
-            let ch = apply_payload_to_peer(&mut self.peers[target_idx], payload, now);
+            let ch = apply_payload_to_peer(&mut self.peers[target_idx], &payload, now);
             return ch || newly_added;
         }
 
@@ -975,7 +1270,7 @@ impl NetSession {
                 return true;
             }
             if now.saturating_sub(self.last_tx_tick) >= 1_200 {
-                self.send_join_probe(cat, name, input_count, anim, now);
+                self.send_join_probe(now);
             }
             return false;
         }
@@ -986,6 +1281,15 @@ impl NetSession {
             return true;
         }
 
+        // Expire stale pending challenges
+        let mut p = 0;
+        while p < self.pending_joins.len() {
+            if self.pending_joins[p].active && now > self.pending_joins[p].expires_tick {
+                self.pending_joins[p] = PendingJoin::empty();
+            }
+            p += 1;
+        }
+
         // Expire stale peers
         let mut i = 0;
         while i < MAX_REMOTE_PEERS {
@@ -994,10 +1298,7 @@ impl NetSession {
                 self.peers[i] = RemotePeer::empty();
                 changed = true;
                 if self.mode == NetMode::Hosting {
-                    let mut fwd = [0u8; PKT_LEN];
-                    self.tx_seq = self.tx_seq.wrapping_add(1);
-                    build_wire_packet(&mut fwd, PKT_LEAVE, expired_slot, self.tx_seq, &self.key, &[0u8; 44]);
-                    self.broadcast_to_guests(&fwd, None);
+                    self.broadcast_to_guests(PKT_LEAVE, expired_slot, &[0u8; 44], None);
                 }
             }
             i += 1;
@@ -1026,6 +1327,11 @@ impl NetSession {
         }
         (any_changed, any_active)
     }
+}
+
+#[inline]
+fn addr_eq(a: &SOCKADDR_IN, b: &SOCKADDR_IN) -> bool {
+    a.sin_addr == b.sin_addr && a.sin_port == b.sin_port
 }
 
 fn make_sockaddr(ip: [u8; 4], port: u16) -> SOCKADDR_IN {
@@ -1216,37 +1522,20 @@ fn apply_payload_to_peer(peer: &mut RemotePeer, p: &[u8; 44], now: u64) -> bool 
     changed
 }
 
-// --- Lightweight ARX Encryption & Keyed MAC (0 dependencies, #![no_std]) ---
+// --- RFC 8439 ChaCha20-Poly1305 AEAD & HMAC-SHA256 Session Key Derivation ---
 
-fn keystream_word(key: &[u8; 6], seq: u32, hdr_tag: u16, block: u32) -> u32 {
-    let k0 = u32::from_le_bytes([key[0], key[1], key[2], key[3]]);
-    let k1 = u32::from_le_bytes([key[4], key[5], (hdr_tag & 0xFF) as u8, (hdr_tag >> 8) as u8]);
-    let mut a = k0 ^ seq.wrapping_mul(0x9E37_79B9);
-    let mut b = k1 ^ block.wrapping_mul(0x85EB_CA6B);
-    let mut r = 0;
-    while r < 4 {
-        a = a.wrapping_add(b).rotate_left(7);
-        b ^= a.wrapping_mul(0xC2B2_AE35);
-        b = b.rotate_left(13);
-        a ^= b.wrapping_add(0x27D4_EB2D);
-        r += 1;
-    }
-    a ^ b
+pub fn derive_handshake_key(lobby_key: &[u8; 16]) -> [u8; 32] {
+    hmac_sha256(lobby_key, &[b"MDOG-V2-HS"])
 }
 
-fn compute_mac(buf: &[u8], key: &[u8; 6]) -> u32 {
-    let mut h = 0x811C_9DC5u32
-        ^ u32::from_le_bytes([key[0], key[1], key[2], key[3]])
-        ^ ((u16::from_le_bytes([key[4], key[5]]) as u32) << 11);
-    for &b in buf {
-        h ^= b as u32;
-        h = h.wrapping_mul(0x0100_0193).rotate_left(5);
-    }
-    h ^= u32::from_le_bytes([key[2], key[3], key[4], key[5]]);
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x7FEB_352D);
-    h ^= h >> 15;
-    h
+pub fn derive_session_key(
+    lobby_key: &[u8; 16],
+    dir: &[u8],
+    client_nonce: &[u8; 8],
+    server_challenge: &[u8; 8],
+    slot: u8,
+) -> [u8; 32] {
+    hmac_sha256(lobby_key, &[b"MDOG-V2-SESS", dir, client_nonce, server_challenge, &[slot]])
 }
 
 pub fn build_wire_packet(
@@ -1254,110 +1543,90 @@ pub fn build_wire_packet(
     pkt_type: u8,
     slot: u8,
     seq: u32,
-    key: &[u8; 6],
+    nonce_hi: &[u8; 8],
+    key: &[u8; 32],
     payload: &[u8; 44],
 ) {
     out[0] = b'M';
-    out[1] = b'D';
+    out[1] = b'2';
     out[2] = pkt_type;
     out[3] = slot;
     let sb = seq.to_le_bytes();
-    out[4] = sb[0];
-    out[5] = sb[1];
-    out[6] = sb[2];
-    out[7] = sb[3];
+    out[4..8].copy_from_slice(&sb);
+    out[8..16].copy_from_slice(nonce_hi);
 
-    let hdr_tag = ((pkt_type as u16) << 8) | (slot as u16);
-    let mut blk = 0u32;
-    while (blk as usize) * 4 < 44 {
-        let ks = keystream_word(key, seq, hdr_tag, blk).to_le_bytes();
-        let off = (blk as usize) * 4;
-        let mut j = 0;
-        while j < 4 && off + j < 44 {
-            out[8 + off + j] = payload[off + j] ^ ks[j];
-            j += 1;
-        }
-        blk += 1;
-    }
+    let mut nonce = [0u8; 12];
+    nonce[0..4].copy_from_slice(&sb);
+    nonce[4..12].copy_from_slice(nonce_hi);
 
-    let mac = compute_mac(&out[..52], key).to_le_bytes();
-    out[52] = mac[0];
-    out[53] = mac[1];
-    out[54] = mac[2];
-    out[55] = mac[3];
+    let mut aad = [0u8; 16];
+    aad.copy_from_slice(&out[0..16]);
+
+    let tag = aead_seal(key, &nonce, &aad, payload, &mut out[16..60]);
+    out[60..76].copy_from_slice(&tag);
 }
 
-/// Wrap-around safe RFC 1982 sequence check: returns `true` iff `seq` is strictly newer than `prev`.
+/// Strictly increasing sequence check for non-wrapping per-session counters.
 #[inline]
 pub fn seq_is_newer(seq: u32, prev: u32) -> bool {
-    let diff = seq.wrapping_sub(prev);
-    diff != 0 && diff < 0x8000_0000
+    seq > prev
 }
 
-pub fn parse_wire_packet(pkt: &[u8; PKT_LEN], key: &[u8; 6]) -> Option<(u8, u8, u32, [u8; 44])> {
-    if pkt[0] != b'M' || pkt[1] != b'D' {
+pub fn parse_wire_packet(pkt: &[u8; PKT_LEN], key: &[u8; 32]) -> Option<(u8, u8, u32, [u8; 44])> {
+    if pkt[0] != b'M' || pkt[1] != b'2' {
         return None;
     }
-    let expected = compute_mac(&pkt[..52], key);
-    let got = u32::from_le_bytes([pkt[52], pkt[53], pkt[54], pkt[55]]);
-    if expected != got {
+    let mut nonce = [0u8; 12];
+    nonce[0..12].copy_from_slice(&pkt[4..16]);
+
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&pkt[60..76]);
+
+    let mut payload = [0u8; 44];
+    if !aead_open(key, &nonce, &pkt[0..16], &pkt[16..60], &tag, &mut payload) {
         return None;
     }
 
     let pkt_type = pkt[2];
     let slot = pkt[3];
     let seq = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
-    let hdr_tag = ((pkt_type as u16) << 8) | (slot as u16);
-
-    let mut payload = [0u8; 44];
-    let mut blk = 0u32;
-    while (blk as usize) * 4 < 44 {
-        let ks = keystream_word(key, seq, hdr_tag, blk).to_le_bytes();
-        let off = (blk as usize) * 4;
-        let mut j = 0;
-        while j < 4 && off + j < 44 {
-            payload[off + j] = pkt[8 + off + j] ^ ks[j];
-            j += 1;
-        }
-        blk += 1;
-    }
     Some((pkt_type, slot, seq, payload))
 }
 
-// --- Lobby Code Base32 Encoding / Decoding (Zero Server Lookup!) ---
+// --- Lobby Code Base32 Encoding / Decoding (Zero Server Lookup, 128-bit Key!) ---
 
-fn code_checksum(raw16: &[u8; 16]) -> u8 {
+fn code_checksum(raw26: &[u8; 26]) -> u8 {
     let mut acc = 0x5Au8;
-    for &b in raw16 {
+    for &b in raw26 {
         acc = acc.wrapping_add(b).rotate_left(3) ^ 0xA7;
     }
     acc
 }
 
-pub fn encode_lobby_code(code: LobbyCode, out: &mut [u8; 44]) -> usize {
-    let mut raw = [0u8; 17];
+pub fn encode_lobby_code(code: LobbyCode, out: &mut [u8; 64]) -> usize {
+    let mut raw = [0u8; 27];
     raw[0..4].copy_from_slice(&code.ext_ip);
     let pb = code.port.to_be_bytes();
     raw[4] = pb[0];
     raw[5] = pb[1];
     raw[6..10].copy_from_slice(&code.local_ip);
-    raw[10..16].copy_from_slice(&code.key);
-    let mut first16 = [0u8; 16];
-    first16.copy_from_slice(&raw[..16]);
-    raw[16] = code_checksum(&first16);
+    raw[10..26].copy_from_slice(&code.key);
+    let mut first26 = [0u8; 26];
+    first26.copy_from_slice(&raw[..26]);
+    raw[26] = code_checksum(&first26);
 
     let mut pos = 0usize;
     push_bytes(b"MDOG", out, &mut pos);
 
-    // 17 bytes = 136 bits -> 28 base32 chars (7 groups of 4)
+    // 27 bytes = 216 bits -> 44 base32 chars (11 groups of 4, 4 trailing zero bits)
     let mut bit_buf: u32 = 0;
     let mut bits: u32 = 0;
     let mut char_idx = 0usize;
     let mut byte_idx = 0usize;
 
-    while char_idx < 28 {
+    while char_idx < 44 {
         if bits < 5 {
-            let next_b = if byte_idx < 17 {
+            let next_b = if byte_idx < 27 {
                 let b = raw[byte_idx];
                 byte_idx += 1;
                 b as u32
@@ -1383,8 +1652,8 @@ pub fn encode_lobby_code(code: LobbyCode, out: &mut [u8; 44]) -> usize {
 }
 
 pub fn decode_lobby_code(text: &[u8]) -> Option<LobbyCode> {
-    // Strip whitespace/quotes and skip optional "MDOG" prefix
-    let mut clean = [0u8; 40];
+    // Strip whitespace/punctuation and skip optional "MDOG" prefix
+    let mut clean = [0u8; 56];
     let mut clen = 0usize;
     for &b in text {
         let u = if b >= b'a' && b <= b'z' { b - 32 } else { b };
@@ -1395,15 +1664,15 @@ pub fn decode_lobby_code(text: &[u8]) -> Option<LobbyCode> {
             }
         }
     }
-    let slice = if clen >= 32 && &clean[..4] == b"MDOG" {
-        &clean[4..32]
-    } else if clen == 28 {
-        &clean[..28]
+    let slice = if clen >= 48 && &clean[..4] == b"MDOG" {
+        &clean[4..48]
+    } else if clen == 44 {
+        &clean[..44]
     } else {
         return None;
     };
 
-    let mut raw = [0u8; 18];
+    let mut raw = [0u8; 28];
     let mut out_idx = 0usize;
     let mut bit_buf: u32 = 0;
     let mut bits: u32 = 0;
@@ -1426,20 +1695,21 @@ pub fn decode_lobby_code(text: &[u8]) -> Option<LobbyCode> {
             }
         }
     }
-    if out_idx < 17 || (bits > 0 && (bit_buf & ((1u32 << bits) - 1)) != 0) {
+    if out_idx < 27 || (bits > 0 && (bit_buf & ((1u32 << bits) - 1)) != 0) {
         return None;
     }
 
-    let mut first16 = [0u8; 16];
-    first16.copy_from_slice(&raw[..16]);
-    if code_checksum(&first16) != raw[16] {
+    let mut first26 = [0u8; 26];
+    first26.copy_from_slice(&raw[..26]);
+    if code_checksum(&first26) != raw[26] {
         return None;
     }
 
     let ext_ip = [raw[0], raw[1], raw[2], raw[3]];
     let port = u16::from_be_bytes([raw[4], raw[5]]);
     let local_ip = [raw[6], raw[7], raw[8], raw[9]];
-    let key = [raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]];
+    let mut key = [0u8; 16];
+    key.copy_from_slice(&raw[10..26]);
     if port == 0 || (ext_ip == [0; 4] && local_ip == [0; 4]) {
         return None;
     }
@@ -1456,7 +1726,6 @@ pub fn parse_ipv4(text: &[u8]) -> Option<[u8; 4]> {
     let mut ip = [0u8; 4];
     let mut oct = 0usize;
     let mut i = 0usize;
-    // Skip leading spaces/quotes
     while i < text.len() && (text[i] == b' ' || text[i] == b'\r' || text[i] == b'\n' || text[i] == b'\t') {
         i += 1;
     }
@@ -1514,11 +1783,13 @@ pub unsafe fn disable_udp_connreset(s: SOCKET) -> bool {
     ) == 0
 }
 
+/// Strict RFC 1918 private LAN check (excludes loopback `127/8` and link-local `169.254/16`).
+fn is_strict_router_lan_ip(ip: [u8; 4]) -> bool {
+    ip[0] == 10 || (ip[0] == 192 && ip[1] == 168) || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31)
+}
+
 fn is_private_lan_ip(ip: [u8; 4]) -> bool {
-    ip[0] == 10
-        || (ip[0] == 192 && ip[1] == 168)
-        || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31)
-        || (ip[0] == 169 && ip[1] == 254)
+    is_strict_router_lan_ip(ip) || (ip[0] == 169 && ip[1] == 254)
 }
 
 fn is_cgnat_ip(ip: [u8; 4]) -> bool {
@@ -1591,7 +1862,7 @@ unsafe fn detect_local_ipv4s() -> ([u8; 4], [u8; 4]) {
     (lan, vpn)
 }
 
-// --- Strictly Local-LAN UPnP IGD (Talks ONLY to your own private-IP router!) ---
+// --- Strictly Gateway-Pinned Local-LAN UPnP IGD (Anti-SSRF + Bounded Deadline!) ---
 
 static mut UPNP_IO_BUF: [u8; 16384] = [0; 16384];
 static mut UPNP_REQ_BUF: [u8; 2048] = [0; 2048];
@@ -1684,6 +1955,24 @@ fn trim_ws(mut s: &[u8]) -> &[u8] {
     s
 }
 
+fn is_safe_http_path(path: &[u8]) -> bool {
+    if path.is_empty() || path[0] != b'/' || path.len() > 128 {
+        return false;
+    }
+    let mut i = 0;
+    while i < path.len() {
+        let b = path[i];
+        if b <= 0x20 || b > 0x7E {
+            return false;
+        }
+        if i + 1 < path.len() && b == b'.' && path[i + 1] == b'.' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 pub fn http_status_is_200(resp: &[u8]) -> bool {
     let mut line_end = 0usize;
     while line_end < resp.len() && resp[line_end] != b'\r' && resp[line_end] != b'\n' {
@@ -1707,7 +1996,11 @@ pub fn http_status_is_200(resp: &[u8]) -> bool {
         && (i + 3 == line.len() || line[i + 3] == b' ')
 }
 
-pub fn parse_ssdp_location(resp: &[u8]) -> Option<([u8; 4], u16, [u8; 128], usize)> {
+/// Parse SSDP `LOCATION` strictly requiring the host IP to match `expected_gateway` (anti-SSRF).
+pub fn parse_ssdp_location(resp: &[u8], expected_gateway: [u8; 4]) -> Option<([u8; 4], u16, [u8; 128], usize)> {
+    if !is_strict_router_lan_ip(expected_gateway) {
+        return None;
+    }
     let mut pos = 0usize;
     while pos < resp.len() {
         let start = pos;
@@ -1727,7 +2020,7 @@ pub fn parse_ssdp_location(resp: &[u8]) -> Option<([u8; 4], u16, [u8; 128], usiz
         }
         let url = &val[7..];
         let router_ip = parse_ipv4(url)?;
-        if !is_private_lan_ip(router_ip) {
+        if router_ip != expected_gateway {
             return None;
         }
         let mut idx = 0usize;
@@ -1742,9 +2035,10 @@ pub fn parse_ssdp_location(resp: &[u8]) -> Option<([u8; 4], u16, [u8; 128], usiz
                 p = p * 10 + (url[idx] - b'0') as u32;
                 idx += 1;
             }
-            if p > 0 && p <= 65535 {
-                router_port = p as u16;
+            if p == 0 || p > 65535 {
+                return None;
             }
+            router_port = p as u16;
         }
         let path_raw = trim_ws(&url[idx..]);
         let mut desc_path = [0u8; 128];
@@ -1752,8 +2046,11 @@ pub fn parse_ssdp_location(resp: &[u8]) -> Option<([u8; 4], u16, [u8; 128], usiz
             desc_path[0] = b'/';
             1
         } else {
-            let n = path_raw.len().min(desc_path.len());
-            desc_path[..n].copy_from_slice(&path_raw[..n]);
+            if !is_safe_http_path(path_raw) {
+                return None;
+            }
+            let n = path_raw.len();
+            desc_path[..n].copy_from_slice(path_raw);
             n
         };
         return Some((router_ip, router_port, desc_path, desc_len));
@@ -1761,7 +2058,12 @@ pub fn parse_ssdp_location(resp: &[u8]) -> Option<([u8; 4], u16, [u8; 128], usiz
     None
 }
 
-pub fn parse_upnp_service(xml: &[u8]) -> Option<([u8; 128], usize, bool, u8)> {
+/// Parse router XML description for WANIPConnection/WANPPPConnection, enforcing same-origin `<controlURL>`.
+pub fn parse_upnp_service(
+    xml: &[u8],
+    expected_ip: [u8; 4],
+    expected_port: u16,
+) -> Option<([u8; 128], usize, bool, u8)> {
     let (svc_pos, is_ppp, ver) = if let Some(p) = find_bytes_ci(xml, b"wanipconnection:1") {
         (p, false, 1u8)
     } else if let Some(p) = find_bytes_ci(xml, b"wanpppconnection:1") {
@@ -1786,27 +2088,54 @@ pub fn parse_upnp_service(xml: &[u8]) -> Option<([u8; 128], usize, bool, u8)> {
         return None;
     }
 
-    // Handle absolute http://router:port/path controlURLs returned by some routers
+    // If absolute http:// URL, strictly enforce same-origin (expected_ip:expected_port)
     if starts_with_ci(raw_url, b"http://") {
         let after = &raw_url[7..];
-        let mut slash = 0usize;
-        while slash < after.len() && after[slash] != b'/' {
-            slash += 1;
+        let ip = parse_ipv4(after)?;
+        if ip != expected_ip {
+            return None;
         }
-        raw_url = if slash < after.len() { &after[slash..] } else { b"/" };
+        let mut idx = 0usize;
+        while idx < after.len() && (after[idx] == b'.' || (after[idx] >= b'0' && after[idx] <= b'9')) {
+            idx += 1;
+        }
+        let mut port = 80u16;
+        if idx < after.len() && after[idx] == b':' {
+            idx += 1;
+            let mut p = 0u32;
+            while idx < after.len() && after[idx] >= b'0' && after[idx] <= b'9' {
+                p = p * 10 + (after[idx] - b'0') as u32;
+                idx += 1;
+            }
+            if p == 0 || p > 65535 {
+                return None;
+            }
+            port = p as u16;
+        }
+        if port != expected_port {
+            return None;
+        }
+        raw_url = if idx < after.len() { &after[idx..] } else { b"/" };
     }
 
     let mut ctrl_path = [0u8; 128];
     let ctrl_len = if raw_url[0] != b'/' {
+        if raw_url.len() + 1 > ctrl_path.len() {
+            return None;
+        }
         ctrl_path[0] = b'/';
-        let copy_n = raw_url.len().min(ctrl_path.len() - 1);
-        ctrl_path[1..1 + copy_n].copy_from_slice(&raw_url[..copy_n]);
-        1 + copy_n
+        ctrl_path[1..1 + raw_url.len()].copy_from_slice(raw_url);
+        1 + raw_url.len()
     } else {
-        let copy_n = raw_url.len().min(ctrl_path.len());
-        ctrl_path[..copy_n].copy_from_slice(&raw_url[..copy_n]);
-        copy_n
+        if raw_url.len() > ctrl_path.len() {
+            return None;
+        }
+        ctrl_path[..raw_url.len()].copy_from_slice(raw_url);
+        raw_url.len()
     };
+    if !is_safe_http_path(&ctrl_path[..ctrl_len]) {
+        return None;
+    }
     Some((ctrl_path, ctrl_len, is_ppp, ver))
 }
 
@@ -1857,18 +2186,25 @@ fn path_hash32(ip: [u8; 4], port: u16, path: &[u8]) -> u32 {
     h
 }
 
-unsafe fn local_http_exchange(ip: [u8; 4], port: u16, req: &[u8]) -> usize {
-    // Safety invariant: NEVER open a TCP connection to any non-LAN IP!
-    if !is_private_lan_ip(ip) {
+/// Local gateway HTTP exchange with strict wall-clock deadline & read cap (prevents trickle DoS!).
+unsafe fn local_http_exchange(ip: [u8; 4], port: u16, req: &[u8], overall_deadline: u64) -> usize {
+    // Safety invariant: NEVER open a TCP connection to non-RFC1918 / link-local / loopback / public IPs!
+    if !is_strict_router_lan_ip(ip) {
         return 0;
     }
+    let now0 = GetTickCount64();
+    if now0 >= overall_deadline {
+        return 0;
+    }
+    let deadline = now0.saturating_add(650).min(overall_deadline);
+
     let s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if s == INVALID_SOCKET {
         return 0;
     }
-    let timeout_ms: u32 = 500;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout_ms as *const u32 as *const u8, 4);
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout_ms as *const u32 as *const u8, 4);
+    let init_timeout = (deadline.saturating_sub(now0) as u32).clamp(1, 500);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &init_timeout as *const u32 as *const u8, 4);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &init_timeout as *const u32 as *const u8, 4);
 
     let addr = make_sockaddr(ip, port);
     if connect(s, &addr, mem::size_of::<SOCKADDR_IN>() as i32) == SOCKET_ERROR {
@@ -1881,7 +2217,17 @@ unsafe fn local_http_exchange(ip: [u8; 4], port: u16, req: &[u8]) -> usize {
     }
 
     let mut total = 0usize;
-    while total < UPNP_IO_BUF.len() {
+    let mut reads = 0usize;
+    while total < UPNP_IO_BUF.len() && reads < 64 {
+        let now = GetTickCount64();
+        if now >= deadline {
+            break;
+        }
+        let rem = (deadline - now).min(450) as u32;
+        if rem == 0 {
+            break;
+        }
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rem as *const u32 as *const u8, 4);
         let n = recv(
             s,
             UPNP_IO_BUF.as_mut_ptr().add(total),
@@ -1892,6 +2238,7 @@ unsafe fn local_http_exchange(ip: [u8; 4], port: u16, req: &[u8]) -> usize {
             break;
         }
         total += n as usize;
+        reads += 1;
     }
     closesocket(s);
     total
@@ -1903,9 +2250,16 @@ unsafe fn upnp_try_map(lan_ip: [u8; 4], port: u16) -> UpnpResult {
         ext_ip: [0; 4],
         cgnat: false,
     };
-    if lan_ip == [0; 4] {
+    if !is_strict_router_lan_ip(lan_ip) {
         return result;
     }
+
+    // Anti-SSRF: query the OS routing table for our real default gateway and refuse all other LAN hosts!
+    let gateway_ip = detect_default_gateway_ipv4();
+    if !is_strict_router_lan_ip(gateway_ip) {
+        return result;
+    }
+
     let s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if s == INVALID_SOCKET {
         return result;
@@ -1914,8 +2268,6 @@ unsafe fn upnp_try_map(lan_ip: [u8; 4], port: u16) -> UpnpResult {
     let local_bind = make_sockaddr(lan_ip, 0);
     let _ = bind(s, &local_bind, mem::size_of::<SOCKADDR_IN>() as i32);
     let _ = setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, lan_ip.as_ptr(), 4);
-    let timeout_ms: u32 = 400;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout_ms as *const u32 as *const u8, 4);
 
     let msearch_v1 = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
     let msearch_v2 = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:2\r\n\r\n";
@@ -1923,12 +2275,19 @@ unsafe fn upnp_try_map(lan_ip: [u8; 4], port: u16) -> UpnpResult {
     sendto(s, msearch_v1.as_ptr(), msearch_v1.len() as i32, 0, &mcast, mem::size_of::<SOCKADDR_IN>() as i32);
     sendto(s, msearch_v2.as_ptr(), msearch_v2.len() as i32, 0, &mcast, mem::size_of::<SOCKADDR_IN>() as i32);
 
-    let deadline = GetTickCount64().saturating_add(1_150);
+    let deadline = GetTickCount64().saturating_add(1_350);
     let mut seen = [0u32; 8];
     let mut seen_cnt = 0usize;
     let mut tries = 0usize;
 
-    while tries < 12 && GetTickCount64() < deadline {
+    while tries < 12 {
+        let now = GetTickCount64();
+        if now >= deadline {
+            break;
+        }
+        let rem = (deadline - now).min(400) as u32;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rem as *const u32 as *const u8, 4);
+
         tries += 1;
         let mut from = SOCKADDR_IN::default();
         let mut from_len = mem::size_of::<SOCKADDR_IN>() as i32;
@@ -1944,8 +2303,13 @@ unsafe fn upnp_try_map(lan_ip: [u8; 4], port: u16) -> UpnpResult {
             break;
         }
 
+        // Anti-SSRF: ignore SSDP replies from any LAN host other than the OS default gateway!
+        if from.sin_addr != gateway_ip {
+            continue;
+        }
+
         let Some((router_ip, router_port, desc_path, desc_len)) =
-            parse_ssdp_location(&UPNP_SSDP_BUF[..n as usize])
+            parse_ssdp_location(&UPNP_SSDP_BUF[..n as usize], gateway_ip)
         else {
             continue;
         };
@@ -1968,7 +2332,7 @@ unsafe fn upnp_try_map(lan_ip: [u8; 4], port: u16) -> UpnpResult {
             seen_cnt += 1;
         }
 
-        // Fetch router XML description to find WANIPConnection / WANPPPConnection controlURL
+        // Fetch router XML description from the verified gateway only
         let mut rp = 0usize;
         push_bytes(b"GET ", &mut UPNP_REQ_BUF, &mut rp);
         push_bytes(&desc_path[..desc_len], &mut UPNP_REQ_BUF, &mut rp);
@@ -1978,12 +2342,12 @@ unsafe fn upnp_try_map(lan_ip: [u8; 4], port: u16) -> UpnpResult {
         push_u64(router_port as u64, &mut UPNP_REQ_BUF, &mut rp);
         push_bytes(b"\r\nConnection: close\r\n\r\n", &mut UPNP_REQ_BUF, &mut rp);
 
-        let xml_len = local_http_exchange(router_ip, router_port, &UPNP_REQ_BUF[..rp]);
+        let xml_len = local_http_exchange(router_ip, router_port, &UPNP_REQ_BUF[..rp], deadline);
         if xml_len == 0 {
             continue;
         }
         let Some((ctrl_path, ctrl_len, is_ppp, service_ver)) =
-            parse_upnp_service(&UPNP_IO_BUF[..xml_len])
+            parse_upnp_service(&UPNP_IO_BUF[..xml_len], router_ip, router_port)
         else {
             continue;
         };
@@ -1998,7 +2362,7 @@ unsafe fn upnp_try_map(lan_ip: [u8; 4], port: u16) -> UpnpResult {
         mapping.mapped_port = port;
 
         // 1. Read external WAN IP directly from our own router (works even if UPnP mapping is disabled!)
-        if let Some(wan_ip) = upnp_soap_get_ext_ip(&mapping) {
+        if let Some(wan_ip) = upnp_soap_get_ext_ip(&mapping, deadline) {
             if is_cgnat_ip(wan_ip) {
                 result.cgnat = true;
             } else if wan_ip != [0; 4] && !is_private_lan_ip(wan_ip) {
@@ -2007,7 +2371,7 @@ unsafe fn upnp_try_map(lan_ip: [u8; 4], port: u16) -> UpnpResult {
         }
 
         // 2. AddPortMapping (UDP port -> lan_ip:port); tries 3600s lease first, then 0s (permanent) fallback
-        if upnp_soap_add(&mapping, lan_ip, port) {
+        if upnp_soap_add(&mapping, lan_ip, port, deadline) {
             mapping.active = true;
             result.mapping = Some(mapping);
             break;
@@ -2018,7 +2382,7 @@ unsafe fn upnp_try_map(lan_ip: [u8; 4], port: u16) -> UpnpResult {
     result
 }
 
-unsafe fn send_upnp_soap(m: &UpnpMapping, action: &[u8], body: &[u8]) -> usize {
+unsafe fn send_upnp_soap(m: &UpnpMapping, action: &[u8], body: &[u8], deadline: u64) -> usize {
     let svc = m.service_urn();
     let mut rp = 0usize;
     push_bytes(b"POST ", &mut UPNP_REQ_BUF, &mut rp);
@@ -2036,27 +2400,27 @@ unsafe fn send_upnp_soap(m: &UpnpMapping, action: &[u8], body: &[u8]) -> usize {
     push_bytes(b"\r\nConnection: close\r\n\r\n", &mut UPNP_REQ_BUF, &mut rp);
     push_bytes(body, &mut UPNP_REQ_BUF, &mut rp);
 
-    local_http_exchange(m.router_ip, m.router_port, &UPNP_REQ_BUF[..rp])
+    local_http_exchange(m.router_ip, m.router_port, &UPNP_REQ_BUF[..rp], deadline)
 }
 
-unsafe fn upnp_soap_add(m: &UpnpMapping, lan_ip: [u8; 4], port: u16) -> bool {
+unsafe fn upnp_soap_add(m: &UpnpMapping, lan_ip: [u8; 4], port: u16, deadline: u64) -> bool {
     let svc = m.service_urn();
     let mut body = [0u8; 768];
     let bp = build_upnp_add_body(svc, lan_ip, port, 3600, &mut body);
-    let n = send_upnp_soap(m, b"AddPortMapping", &body[..bp]);
+    let n = send_upnp_soap(m, b"AddPortMapping", &body[..bp], deadline);
     if n > 0 && http_status_is_200(&UPNP_IO_BUF[..n]) {
         return true;
     }
     // Fallback for strict IGDv1 routers that only allow permanent lease duration (0)
     if m.service_ver == 1 {
         let bp0 = build_upnp_add_body(svc, lan_ip, port, 0, &mut body);
-        let n0 = send_upnp_soap(m, b"AddPortMapping", &body[..bp0]);
+        let n0 = send_upnp_soap(m, b"AddPortMapping", &body[..bp0], deadline);
         return n0 > 0 && http_status_is_200(&UPNP_IO_BUF[..n0]);
     }
     false
 }
 
-unsafe fn upnp_soap_get_ext_ip(m: &UpnpMapping) -> Option<[u8; 4]> {
+unsafe fn upnp_soap_get_ext_ip(m: &UpnpMapping, deadline: u64) -> Option<[u8; 4]> {
     let svc = m.service_urn();
     let mut body = [0u8; 384];
     let mut bp = 0usize;
@@ -2068,7 +2432,7 @@ unsafe fn upnp_soap_get_ext_ip(m: &UpnpMapping) -> Option<[u8; 4]> {
     push_bytes(svc, &mut body, &mut bp);
     push_bytes(b"\"/></s:Body></s:Envelope>", &mut body, &mut bp);
 
-    let n = send_upnp_soap(m, b"GetExternalIPAddress", &body[..bp]);
+    let n = send_upnp_soap(m, b"GetExternalIPAddress", &body[..bp], deadline);
     if n == 0 {
         return None;
     }
@@ -2088,5 +2452,6 @@ unsafe fn upnp_delete_mapping(m: &UpnpMapping) {
     push_bytes(b"\"><NewRemoteHost></NewRemoteHost><NewExternalPort>", &mut body, &mut bp);
     push_u64(m.mapped_port as u64, &mut body, &mut bp);
     push_bytes(b"</NewExternalPort><NewProtocol>UDP</NewProtocol></u:DeletePortMapping></s:Body></s:Envelope>", &mut body, &mut bp);
-    let _ = send_upnp_soap(m, b"DeletePortMapping", &body[..bp]);
+    let deadline = GetTickCount64().saturating_add(500);
+    let _ = send_upnp_soap(m, b"DeletePortMapping", &body[..bp], deadline);
 }

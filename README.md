@@ -68,7 +68,7 @@ Hang out on screen with up to **3 friends** (4 cats total) in a **Horizontal Row
 
 ### Privacy & Architecture
 - **No external servers ever contacted** — zero Google, zero Cloudflare, zero STUN, zero relays.
-- **OS CSPRNG + Encrypted, Replay-Protected UDP** — each lobby generates a fresh 48-bit key using Windows CSPRNG (`RtlGenRandom`), embeds it into the `MDOG-...` lobby code, and every 56-byte UDP packet is encrypted, MAC-verified, and sequence-checked against replays.
+- **OS CSPRNG + RFC 8439 ChaCha20-Poly1305 AEAD UDP** — each lobby generates a fresh 128-bit key using Windows CNG CSPRNG (`BCryptGenRandom`), completes a single-use challenge-response join handshake to derive per-peer directional 256-bit session keys (`HMAC-SHA256`), and authenticates every 76-byte UDP packet with a 128-bit Poly1305 tag, source-origin validation, and strict monotonic replay protection.
 - **Zero key-identity leakage** — never transmits typed characters or virtual keycodes; only paw slaps, click/scroll state, quantized eye direction, counter, name tag, and the 16-byte `CatConfig`.
 - **Event-driven (`WSAAsyncSelect`)** — zero background threads, zero polling loops.
 - **Multi-monitor & Per-Monitor DPI v2** — crisp native vector rendering on mixed 1080p/1440p/4K monitors (`WM_DPICHANGED`) and automatic work-area clamping on monitor unplug or resolution changes (`WM_DISPLAYCHANGE`, `MonitorFromRect`).
