@@ -309,7 +309,7 @@ impl InputAnim {
         let dy = (cur_y - win_cy) as f32 / 260.0;
         let tx = clampf(dx, -1.0, 1.0);
         let ty = clampf(dy, -1.0, 1.0);
-        if absf(tx - self.eye_target_x) > 0.045 || absf(ty - self.eye_target_y) > 0.045 {
+        if absf(tx - self.eye_target_x) > 0.07 || absf(ty - self.eye_target_y) > 0.07 {
             self.eye_target_x = tx;
             self.eye_target_y = ty;
             return true;
@@ -346,16 +346,16 @@ impl InputAnim {
             let decay = (dt_ms / 2).max(4);
             let was_exc = self.is_excited();
             self.combo_energy = self.combo_energy.saturating_sub(decay);
-            if was_exc != self.is_excited() || self.combo_energy > 380 {
+            if was_exc != self.is_excited() {
                 changed = true;
             }
         }
 
         let ex_diff = absf(self.eye_target_x - self.eye_x);
         let ey_diff = absf(self.eye_target_y - self.eye_y);
-        if ex_diff > 0.02 || ey_diff > 0.02 {
-            self.eye_x = lerpf(self.eye_x, self.eye_target_x, 0.35);
-            self.eye_y = lerpf(self.eye_y, self.eye_target_y, 0.35);
+        if ex_diff > 0.025 || ey_diff > 0.025 {
+            self.eye_x = lerpf(self.eye_x, self.eye_target_x, 0.45);
+            self.eye_y = lerpf(self.eye_y, self.eye_target_y, 0.45);
             changed = true;
         } else {
             self.eye_x = self.eye_target_x;
@@ -370,9 +370,9 @@ impl InputAnim {
             || self.key_flash_ms > 0
             || self.mouse_flash_ms > 0
             || self.blink_ms > 0
-            || self.combo_energy > 0
-            || absf(self.eye_target_x - self.eye_x) > 0.02
-            || absf(self.eye_target_y - self.eye_y) > 0.02;
+            || self.combo_energy > 420
+            || absf(self.eye_target_x - self.eye_x) > 0.025
+            || absf(self.eye_target_y - self.eye_y) > 0.025;
 
         (changed, active)
     }

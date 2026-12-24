@@ -119,8 +119,10 @@ struct App {
 
     anim_timer_on: bool,
     input_posted: bool,
+    frame_dirty: bool,
     toast_visible: bool,
     last_anim_tick: u64,
+    last_present_tick: u64,
     last_save_tick: u64,
     rng_counter: u32,
 }
@@ -170,8 +172,10 @@ impl App {
             drag_start_win: POINT { x: 0, y: 0 },
             anim_timer_on: false,
             input_posted: false,
+            frame_dirty: false,
             toast_visible: false,
             last_anim_tick: 0,
+            last_present_tick: 0,
             last_save_tick: 0,
             rng_counter: 1,
         }
@@ -389,6 +393,8 @@ impl App {
             return;
         }
         let now = GetTickCount64();
+        self.last_present_tick = now;
+        self.frame_dirty = false;
         let show_top = self.net.is_active() || self.net.active_toast(now).is_some();
         self.toast_visible = self.net.active_toast(now).is_some();
         let (w, h) = window_pixel_size(
@@ -455,9 +461,18 @@ impl App {
         }
     }
 
+    unsafe fn request_present(&mut self, now: u64) {
+        if now.saturating_sub(self.last_present_tick) >= 32 {
+            self.present();
+        } else {
+            self.frame_dirty = true;
+            self.start_anim_timer();
+        }
+    }
+
     unsafe fn start_anim_timer(&mut self) {
         if !self.anim_timer_on && !self.hwnd.is_null() && !self.hidden {
-            SetTimer(self.hwnd, TIMER_ANIM, 16, None);
+            SetTimer(self.hwnd, TIMER_ANIM, 33, None);
             self.anim_timer_on = true;
             self.last_anim_tick = GetTickCount64();
         }
@@ -642,9 +657,9 @@ impl App {
         append_ascii(menu, MF_STRING, CMD_RANDOM as usize, b"Generate Random Pet  (R)");
         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
-        // Multiplayer submenu (100% zero-third-party UDP Lobby!)
+        // Multiplayer submenu (lean direct P2P UDP Lobby!)
         let sub_mp = CreatePopupMenu();
-        append_ascii(sub_mp, MF_STRING, CMD_MP_CREATE as usize, b"Create Lobby (Auto UPnP / LAN)");
+        append_ascii(sub_mp, MF_STRING, CMD_MP_CREATE as usize, b"Create Lobby (Saved / LAN IP)");
         append_ascii(
             sub_mp,
             MF_STRING,
@@ -852,6 +867,7 @@ impl App {
                     self.drawer_open = false;
                     self.stop_anim_timer();
                     ShowWindow(self.hwnd, SW_HIDE);
+                    self.free_dib();
                     Self::trim_working_set();
                 }
             }
@@ -859,13 +875,7 @@ impl App {
                 self.randomize_cat();
             }
             CMD_MP_CREATE => {
-                self.net.create_lobby(
-                    self.hwnd,
-                    self.state.mp_port,
-                    self.state.host_ip,
-                    false,
-                    now,
-                );
+                self.net.create_lobby(self.hwnd, self.state.mp_port, self.state.host_ip, now);
                 self.present();
             }
             CMD_MP_CREATE_CLIP_IP => {
@@ -874,27 +884,14 @@ impl App {
                 if let Some(ip) = parse_ipv4(&clip[..len]) {
                     self.state.host_ip = ip;
                     self.state.save();
-                    self.net.create_lobby(
-                        self.hwnd,
-                        self.state.mp_port,
-                        ip,
-                        true,
-                        now,
-                    );
+                    self.net.create_lobby(self.hwnd, self.state.mp_port, ip, now);
                 } else {
                     self.net.set_status(b"NO IPV4 IN CLIPBOARD", now, 3500);
                 }
                 self.present();
             }
             CMD_MP_JOIN => {
-                self.net.join_from_clipboard(
-                    self.hwnd,
-                    self.state.cat,
-                    &self.state.player_name,
-                    self.state.input_count,
-                    &self.anim,
-                    now,
-                );
+                self.net.join_from_clipboard(self.hwnd, now);
                 self.present();
             }
             CMD_MP_COPY_CODE => {
@@ -1056,7 +1053,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -
                 false,
             );
             APP.start_anim_timer();
-            APP.present();
+            APP.request_present(now);
             0
         }
         WM_APP_NET => {
@@ -1069,27 +1066,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -
                 now,
             ) {
                 APP.start_anim_timer();
-                APP.present();
+                APP.request_present(now);
             }
             0
         }
         WM_TIMER => {
             if wp == TIMER_ANIM {
                 let now = GetTickCount64();
-                let dt = now.saturating_sub(APP.last_anim_tick).clamp(8, 60) as u16;
+                let dt = now.saturating_sub(APP.last_anim_tick).clamp(16, 80) as u16;
                 APP.last_anim_tick = now;
                 let (c1, a1) = APP.anim.tick(dt);
                 let (c2, a2) = APP.net.tick_remote_anims(dt);
-                if c1 || c2 {
+                if c1 || c2 || APP.frame_dirty {
                     APP.present();
                 }
-                if !a1 && !a2 {
+                if !a1 && !a2 && !APP.frame_dirty {
                     APP.stop_anim_timer();
                 }
             } else if wp == TIMER_SLOW {
                 let now = GetTickCount64();
                 let mut need_redraw = false;
 
+                if APP.anim.combo_energy > 0 && APP.anim.combo_energy <= 420 {
+                    APP.anim.combo_energy = APP.anim.combo_energy.saturating_sub(250);
+                }
                 if APP.toast_visible && APP.net.active_toast(now).is_none() {
                     need_redraw = true;
                 }
@@ -1122,7 +1122,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -
                 }
                 if !APP.anim.idle_trimmed
                     && !APP.drawer_open
-                    && !APP.net.is_active()
+                    && !APP.anim_timer_on
                     && now.saturating_sub(APP.anim.last_input_tick) >= IDLE_TRIM_MS
                 {
                     APP.anim.idle_trimmed = true;

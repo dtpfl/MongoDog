@@ -7,6 +7,8 @@ fn main() {
                 "/SUBSYSTEM:WINDOWS",
                 "/ENTRY:mainCRTStartup",
                 "/NODEFAULTLIB",
+                "/STACK:131072,4096",
+                "/HEAP:65536,4096",
                 "/OPT:REF",
                 "/OPT:ICF",
                 "/MERGE:.rdata=.text",

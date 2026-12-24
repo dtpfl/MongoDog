@@ -126,20 +126,13 @@ pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
 pub const CF_TEXT: u32 = 1;
 pub const GMEM_MOVEABLE: u32 = 0x0002;
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
 pub const AF_INET: i32 = 2;
-pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
-pub const IPPROTO_IP: i32 = 0;
-pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_UDP: i32 = 17;
-pub const IP_MULTICAST_IF: i32 = 9;
-pub const SOL_SOCKET: i32 = 0xFFFF;
-pub const SO_RCVTIMEO: i32 = 0x1006;
-pub const SO_SNDTIMEO: i32 = 0x1005;
 pub const FIONBIO: i32 = -2147195266i32; // 0x8004667E
 pub const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
-pub const WSAEWOULDBLOCK: i32 = 10035;
 pub const WSAEMSGSIZE: i32 = 10040;
 pub const WSAECONNRESET: i32 = 10054;
 pub const FD_READ: i32 = 1;
@@ -336,11 +329,10 @@ unsafe extern "system" {
     pub fn GlobalLock(hMem: HGLOBAL) -> *mut c_void;
     pub fn GlobalUnlock(hMem: HGLOBAL) -> i32;
     pub fn GlobalFree(hMem: HGLOBAL) -> HGLOBAL;
-    pub fn LoadLibraryA(lpLibFileName: *const u8) -> HINSTANCE;
+    pub fn LoadLibraryExA(lpLibFileName: *const u8, hFile: HANDLE, dwFlags: u32) -> HINSTANCE;
     pub fn FreeLibrary(hLibModule: HINSTANCE) -> i32;
     pub fn GetProcAddress(hModule: HINSTANCE, lpProcName: *const u8) -> *const c_void;
     pub fn GetModuleHandleA(lpModuleName: *const u8) -> HINSTANCE;
-    pub fn GetCurrentProcessId() -> u32;
     pub fn CreateMutexW(
         lpMutexAttributes: *mut c_void,
         bInitialOwner: i32,
@@ -486,8 +478,6 @@ unsafe extern "system" {
     pub fn closesocket(s: SOCKET) -> i32;
     pub fn bind(s: SOCKET, name: *const SOCKADDR_IN, namelen: i32) -> i32;
     pub fn connect(s: SOCKET, name: *const SOCKADDR_IN, namelen: i32) -> i32;
-    pub fn send(s: SOCKET, buf: *const u8, len: i32, flags: i32) -> i32;
-    pub fn recv(s: SOCKET, buf: *mut u8, len: i32, flags: i32) -> i32;
     pub fn sendto(
         s: SOCKET,
         buf: *const u8,
@@ -503,13 +493,6 @@ unsafe extern "system" {
         flags: i32,
         from: *mut SOCKADDR_IN,
         fromlen: *mut i32,
-    ) -> i32;
-    pub fn setsockopt(
-        s: SOCKET,
-        level: i32,
-        optname: i32,
-        optval: *const u8,
-        optlen: i32,
     ) -> i32;
     pub fn ioctlsocket(s: SOCKET, cmd: i32, argp: *mut u32) -> i32;
     pub fn WSAIoctl(
@@ -768,67 +751,4 @@ pub unsafe fn create_rgba_icon(w: i32, h: i32, draw: &mut dyn FnMut(&mut [u32]))
     DeleteObject(mask_bmp);
     DeleteObject(color_bmp);
     icon
-}
-
-/// Fill `buf` using Windows OS CSPRNG (`bcrypt!BCryptGenRandom`, with `advapi32!SystemFunction036` fallback).
-/// Loaded on-demand only when networking runs (0 extra startup RAM / DLL imports when solo!).
-pub unsafe fn fill_csprng(buf: &mut [u8]) -> bool {
-    if buf.is_empty() {
-        return true;
-    }
-    let bcr = LoadLibraryA(b"bcrypt.dll\0".as_ptr());
-    if !bcr.is_null() {
-        let p = GetProcAddress(bcr, b"BCryptGenRandom\0".as_ptr());
-        let ok = if !p.is_null() {
-            let f: unsafe extern "system" fn(*mut c_void, *mut u8, u32, u32) -> i32 =
-                core::mem::transmute(p);
-            f(core::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, 0x0000_0002) == 0
-        } else {
-            false
-        };
-        FreeLibrary(bcr);
-        if ok {
-            return true;
-        }
-    }
-
-    let adv = LoadLibraryA(b"advapi32.dll\0".as_ptr());
-    if adv.is_null() {
-        return false;
-    }
-    let mut ok = false;
-    let p = GetProcAddress(adv, b"SystemFunction036\0".as_ptr());
-    if !p.is_null() {
-        let f: unsafe extern "system" fn(*mut u8, u32) -> u8 = core::mem::transmute(p);
-        ok = f(buf.as_mut_ptr(), buf.len() as u32) != 0;
-    }
-    FreeLibrary(adv);
-    ok
-}
-
-/// Query the Windows routing table (`iphlpapi!GetBestRoute`) for the default IPv4 gateway (0 external packets!).
-/// Used to strictly pin local UPnP SSDP discovery & HTTP requests to the actual router gateway (anti-SSRF).
-pub unsafe fn detect_default_gateway_ipv4() -> [u8; 4] {
-    let iph = LoadLibraryA(b"iphlpapi.dll\0".as_ptr());
-    if iph.is_null() {
-        return [0; 4];
-    }
-    let mut gw = [0u8; 4];
-    let p = GetProcAddress(iph, b"GetBestRoute\0".as_ptr());
-    if !p.is_null() {
-        let f: unsafe extern "system" fn(u32, u32, *mut [u32; 14]) -> u32 = core::mem::transmute(p);
-        let dest = u32::from_ne_bytes([192, 0, 2, 1]); // RFC 5737 TEST-NET-1 -> default route
-        let mut row = [0u32; 14];
-        if f(dest, 0, &mut row) == 0 {
-            let candidate = row[3].to_ne_bytes(); // MIB_IPFORWARDROW.dwForwardNextHop
-            if candidate != [0; 4]
-                && candidate[0] != 127
-                && !(candidate[0] == 169 && candidate[1] == 254)
-            {
-                gw = candidate;
-            }
-        }
-    }
-    FreeLibrary(iph);
-    gw
 }

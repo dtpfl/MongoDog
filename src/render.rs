@@ -189,6 +189,7 @@ pub fn hit_test_ui(
     DrawerHit::PanelBg
 }
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct DrawCtx {
     scale: f32,
@@ -198,9 +199,14 @@ struct DrawCtx {
 }
 
 impl DrawCtx {
+    #[inline(always)]
+    fn xform(&self) -> &[f32; 4] {
+        unsafe { &*(self as *const DrawCtx as *const [f32; 4]) }
+    }
+
     #[inline]
     fn fill(
-        self,
+        &self,
         canvas: &mut Canvas,
         x0: f32,
         y0: f32,
@@ -210,15 +216,12 @@ impl DrawCtx {
         opacity: f32,
         mut f: impl FnMut(f32, f32) -> f32,
     ) {
-        canvas.raster_sdf(
-            self.scale, self.x_off_px, self.y_off_px, self.flip_w,
-            x0, y0, x1, y1, color, color, 0.0, opacity, &mut f,
-        );
+        canvas.raster_sdf(self.xform(), &[x0, y0, x1, y1], color, color, 0.0, opacity, &mut f);
     }
 
     #[inline]
     fn stroke(
-        self,
+        &self,
         canvas: &mut Canvas,
         x0: f32,
         y0: f32,
@@ -229,16 +232,13 @@ impl DrawCtx {
         stroke_w: f32,
         mut f: impl FnMut(f32, f32) -> f32,
     ) {
-        canvas.raster_sdf(
-            self.scale, self.x_off_px, self.y_off_px, self.flip_w,
-            x0, y0, x1, y1, fill, stroke, stroke_w, 1.0, &mut f,
-        );
+        canvas.raster_sdf(self.xform(), &[x0, y0, x1, y1], fill, stroke, stroke_w, 1.0, &mut f);
     }
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn circle(
-        self,
+        &self,
         canvas: &mut Canvas,
         cx: f32,
         cy: f32,
@@ -250,8 +250,8 @@ impl DrawCtx {
     ) {
         let p = r + 2.0;
         canvas.raster_sdf(
-            self.scale, self.x_off_px, self.y_off_px, self.flip_w,
-            cx - p, cy - p, cx + p, cy + p,
+            self.xform(),
+            &[cx - p, cy - p, cx + p, cy + p],
             fill, stroke, stroke_w, alpha,
             &mut |lx, ly| sd_circle(lx, ly, cx, cy, r),
         );
@@ -260,7 +260,7 @@ impl DrawCtx {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn ellipse(
-        self,
+        &self,
         canvas: &mut Canvas,
         cx: f32,
         cy: f32,
@@ -275,8 +275,8 @@ impl DrawCtx {
     ) {
         let m = maxf(rx, ry) + 3.0;
         canvas.raster_sdf(
-            self.scale, self.x_off_px, self.y_off_px, self.flip_w,
-            cx - m, cy - m, cx + m, cy + m,
+            self.xform(),
+            &[cx - m, cy - m, cx + m, cy + m],
             fill, stroke, stroke_w, alpha,
             &mut |lx, ly| sd_rot_ellipse(lx, ly, cx, cy, rx, ry, cos_a, sin_a),
         );
@@ -285,7 +285,7 @@ impl DrawCtx {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn rbox(
-        self,
+        &self,
         canvas: &mut Canvas,
         cx: f32,
         cy: f32,
@@ -302,8 +302,8 @@ impl DrawCtx {
         let pad_x = hx * absf(cos_a) + hy * absf(sin_a) + 3.0;
         let pad_y = hx * absf(sin_a) + hy * absf(cos_a) + 3.0;
         canvas.raster_sdf(
-            self.scale, self.x_off_px, self.y_off_px, self.flip_w,
-            cx - pad_x, cy - pad_y, cx + pad_x, cy + pad_y,
+            self.xform(),
+            &[cx - pad_x, cy - pad_y, cx + pad_x, cy + pad_y],
             fill, stroke, stroke_w, alpha,
             &mut |lx, ly| sd_rot_round_box(lx, ly, cx, cy, hx, hy, r, cos_a, sin_a),
         );
@@ -312,7 +312,7 @@ impl DrawCtx {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn seg(
-        self,
+        &self,
         canvas: &mut Canvas,
         ax: f32,
         ay: f32,
@@ -324,8 +324,8 @@ impl DrawCtx {
     ) {
         let p = r + 2.0;
         canvas.raster_sdf(
-            self.scale, self.x_off_px, self.y_off_px, self.flip_w,
-            minf(ax, bx) - p, minf(ay, by) - p, maxf(ax, bx) + p, maxf(ay, by) + p,
+            self.xform(),
+            &[minf(ax, bx) - p, minf(ay, by) - p, maxf(ax, bx) + p, maxf(ay, by) + p],
             col, col, 0.0, alpha,
             &mut |lx, ly| sd_segment(lx, ly, ax, ay, bx, by) - r,
         );
@@ -841,9 +841,7 @@ fn draw_lobby_bar(canvas: &mut Canvas, net: &NetSession, ui_s: i32, now: u64, ho
                 push_bytes(b"HOST ", &mut buf, &mut p);
                 push_u64(net.total_cats() as u64, &mut buf, &mut p);
                 push_bytes(b"/4 ", &mut buf, &mut p);
-                if net.upnp_ok {
-                    push_bytes(b"UPNP", &mut buf, &mut p);
-                } else if net.has_ext_ip {
+                if net.has_ext_ip {
                     push_bytes(b"EXT", &mut buf, &mut p);
                 } else {
                     push_bytes(b"LAN/VPN", &mut buf, &mut p);

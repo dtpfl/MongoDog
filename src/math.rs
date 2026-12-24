@@ -311,11 +311,10 @@ pub struct Canvas<'a> {
 
 impl<'a> Canvas<'a> {
     pub fn clear(&mut self) {
-        for p in self.pixels.iter_mut() {
-            *p = 0;
-        }
+        self.pixels.fill(0);
     }
 
+    #[inline]
     pub fn blend_px(&mut self, x: i32, y: i32, c: Rgb, alpha: f32) {
         if x < 0 || y < 0 || x >= self.width || y >= self.height || alpha <= 0.002 {
             return;
@@ -324,26 +323,25 @@ impl<'a> Canvas<'a> {
         let Some(slot) = self.pixels.get_mut(idx) else {
             return;
         };
-        if alpha >= 0.998 {
-            *slot = (255u32 << 24) | ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32);
+        let a = (alpha * 255.0 + 0.5) as u32;
+        if a == 0 {
+            return;
+        }
+        if a >= 255 {
+            *slot = 0xFF00_0000 | ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32);
             return;
         }
         let dst = *slot;
-        let da = ((dst >> 24) & 0xFF) as f32;
-        let dr = ((dst >> 16) & 0xFF) as f32;
-        let dg = ((dst >> 8) & 0xFF) as f32;
-        let db = (dst & 0xFF) as f32;
-
-        let inv = 1.0 - alpha;
-        let or = ((c.r as f32) * alpha + dr * inv + 0.5) as u32;
-        let og = ((c.g as f32) * alpha + dg * inv + 0.5) as u32;
-        let ob = ((c.b as f32) * alpha + db * inv + 0.5) as u32;
-        let oa = (255.0 * alpha + da * inv + 0.5) as u32;
-
-        *slot = (oa.min(255) << 24)
-            | (or.min(255) << 16)
-            | (og.min(255) << 8)
-            | ob.min(255);
+        let inv = 255 - a;
+        let div255 = |v: u32| -> u32 {
+            let t = v + 128;
+            (t + (t >> 8)) >> 8
+        };
+        let oa = div255(255 * a + ((dst >> 24) & 0xFF) * inv);
+        let or = div255((c.r as u32) * a + ((dst >> 16) & 0xFF) * inv);
+        let og = div255((c.g as u32) * a + ((dst >> 8) & 0xFF) * inv);
+        let ob = div255((c.b as u32) * a + (dst & 0xFF) * inv);
+        *slot = (oa << 24) | (or << 16) | (og << 8) | ob;
     }
 
     /// Single unified SDF rasterizer (both fill-only when `stroke_w <= 0.0` and fill+stroke!).
@@ -351,20 +349,16 @@ impl<'a> Canvas<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn raster_sdf(
         &mut self,
-        scale: f32,
-        x_off_px: f32,
-        y_off_px: f32,
-        flip_w: f32,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
+        xform: &[f32; 4], // [scale, x_off_px, y_off_px, flip_w]
+        bounds: &[f32; 4], // [x0, y0, x1, y1]
         fill: Rgb,
         stroke: Rgb,
         stroke_w: f32,
         opacity: f32,
         f: &mut dyn FnMut(f32, f32) -> f32,
     ) {
+        let [scale, x_off_px, y_off_px, flip_w] = *xform;
+        let [x0, y0, x1, y1] = *bounds;
         let pad = if stroke_w > 0.0 { stroke_w + 2.0 } else { 0.0 };
         let (rx0, rx1) = if flip_w > 0.0 {
             (flip_w - (x1 + pad), flip_w - (x0 - pad))

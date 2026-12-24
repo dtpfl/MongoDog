@@ -68,19 +68,17 @@ Hang out on screen with up to **3 friends** (4 cats total) in a **Horizontal Row
 
 ### Privacy & Architecture
 - **No external servers ever contacted** — zero Google, zero Cloudflare, zero STUN, zero relays.
-- **OS CSPRNG + RFC 8439 ChaCha20-Poly1305 AEAD UDP** — each lobby generates a fresh 128-bit key using Windows CNG CSPRNG (`BCryptGenRandom`), completes a single-use challenge-response join handshake to derive per-peer directional 256-bit session keys (`HMAC-SHA256`), and authenticates every 76-byte UDP packet with a 128-bit Poly1305 tag, source-origin validation, and strict monotonic replay protection.
+- **Windows CNG AES-256-GCM AEAD UDP** — loads `bcrypt.dll` strictly from `System32` only while a lobby is active (0 extra solo RAM), generates a fresh 128-bit key via `BCryptGenRandom`, completes a single-use challenge-response join handshake to derive per-peer directional 256-bit session keys (`HMAC-SHA256`), and authenticates every 76-byte UDP packet with a 128-bit GCM tag, source-origin validation, and strict monotonic replay protection.
 - **Zero key-identity leakage** — never transmits typed characters or virtual keycodes; only paw slaps, click/scroll state, quantized eye direction, counter, name tag, and the 16-byte `CatConfig`.
 - **Event-driven (`WSAAsyncSelect`)** — zero background threads, zero polling loops.
 - **Multi-monitor & Per-Monitor DPI v2** — crisp native vector rendering on mixed 1080p/1440p/4K monitors (`WM_DPICHANGED`) and automatic work-area clamping on monitor unplug or resolution changes (`WM_DISPLAYCHANGE`, `MonitorFromRect`).
 
 ### Hosting a Lobby
-1. **Router with UPnP (e.g. FRITZ!Box)** or **LAN / WireGuard / Tailscale / Radmin VPN:**
-   - Right-click → **Multiplayer (4P P2P)** → **Create Lobby (Auto UPnP / LAN)**.
-   - MongoDog talks strictly to your own local router over LAN for UPnP (`AddPortMapping` + `GetExternalIPAddress`), copies a `MDOG-...` code to your clipboard, and automatically removes the UPnP mapping when you leave or quit.
-2. **Router without UPnP (e.g. Telekom Speedport):**
+1. **LAN / Tailscale / Radmin VPN (zero router setup):**
+   - Right-click → **Multiplayer (4P P2P)** → **Create Lobby (Saved / LAN IP)** (copies a `MDOG-...` code to your clipboard).
+2. **Direct Internet P2P:**
    - Forward UDP port `42771` (configurable in `state.txt`) to your PC once in your router settings.
-   - Copy your public IP from your router's status page → Right-click → **Multiplayer (4P P2P)** → **Create Lobby (Use Clipboard IP)**.
-   - MongoDog saves the IP for convenience and copies your `MDOG-...` lobby code to your clipboard.
+   - Copy your public IPv4 → Right-click → **Multiplayer (4P P2P)** → **Create Lobby (Use Clipboard IP)** (saved automatically for future 1-click hosting).
 3. Paste the `MDOG-...` code to your friends (e.g. in Discord).
 
 ### Joining a Lobby
