@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run tests & build Windows x64 release binary
+        shell: pwsh
+        run: |
+          cargo test
+          cargo build --release --bin mongodog
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/mongodog.exe dist/mongodog-windows-x64.exe
+          $exe = Get-Item dist/mongodog-windows-x64.exe
+          $kb = [math]::Round($exe.Length / 1024, 1)
+          $hash = (Get-FileHash -Algorithm SHA256 $exe.FullName).Hash.ToLower()
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) "dist/SHA256SUMS.txt"),
+            "$hash  mongodog-windows-x64.exe`n",
+            [System.Text.Encoding]::ASCII
+          )
+          Write-Host "Built mongodog-windows-x64.exe: $($exe.Length) bytes ($kb KB)"
+          Get-Content dist/SHA256SUMS.txt
+          "SIZE_KB=$kb" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $notes = @(
+            "### MongoDog $($env:TAG)"
+            ""
+            "- Standalone Windows x64 binary (``mongodog-windows-x64.exe``, **$($env:SIZE_KB) KB**)"
+            "- Zero dependencies, 5 procedural MongoDog breeds + classic cats, live customizer, system tray icon, single-instance protection, and zero-third-party 4-player P2P UDP lobbies"
+          ) -join "`n"
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          [System.IO.File]::WriteAllText($notesFile, $notes, [System.Text.Encoding]::UTF8)
+
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:TAG *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+
+          if ($exists) {
+            gh release edit $env:TAG --title "MongoDog $($env:TAG)" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release upload $env:TAG dist/mongodog-windows-x64.exe dist/SHA256SUMS.txt --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $env:TAG dist/mongodog-windows-x64.exe dist/SHA256SUMS.txt `
+              --title "MongoDog $($env:TAG)" `
+              --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

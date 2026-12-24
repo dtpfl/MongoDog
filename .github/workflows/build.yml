@@ -1,0 +1,33 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Rust toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Run unit & integration tests
+        shell: pwsh
+        run: cargo test
+
+      - name: Build ultra-minimal release binary
+        shell: pwsh
+        run: |
+          cargo build --release --bin mongodog
+          $exe = Get-Item target/release/mongodog.exe
+          $kb = [math]::Round($exe.Length / 1024, 1)
+          Write-Host "Built mongodog.exe: $($exe.Length) bytes ($kb KB)"
